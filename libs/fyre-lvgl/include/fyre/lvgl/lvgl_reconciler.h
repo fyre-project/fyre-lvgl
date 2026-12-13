@@ -1,0 +1,129 @@
+#pragma once
+
+#include "fyre/bridge/geometry.h"
+#include "fyre/bridge/types.h"
+#include "fyre/lvgl/aria_focus.h"
+#include "fyre/lvgl/diagnostics.h"
+#include "fyre/lvgl/element_registry.h"
+#include "fyre/lvgl/font_registry.h"
+#include "fyre/lvgl/image_loader.h"
+#include "fyre/lvgl/lifecycle.h"
+#include "fyre/lvgl/modifier_parser.h"
+#include "fyre/lvgl/node_store.h"
+
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+struct _lv_obj_t;
+typedef struct _lv_obj_t lv_obj_t;
+struct _lv_group_t;
+typedef struct _lv_group_t lv_group_t;
+struct _lv_display_t;
+typedef struct _lv_display_t lv_display_t;
+
+namespace fyre::lvgl {
+
+struct ReconcilerCallbacks {
+    std::function<void(const bridge::InputEvent&)> onInputEvent;
+    std::function<void(std::string_view action)> onLifecycleAction; // "retry" | "reload" | "back"
+    std::function<void(std::string_view href)> onNavigateLink;
+};
+
+// Imperative `NodeId -> lv_obj_t*` reconciler driving real LVGL 9 widget trees.
+// Guarantees zero leaked lv_obj_t instances or dangling user_data pointers via LV_EVENT_DELETE hooks.
+class LvglReconciler {
+public:
+    LvglReconciler(
+        const FyreElementRegistry& registry,
+        ModifierParser& modifierParser,
+        FyreFontRegistry& fontRegistry,
+        FyreImageLoader& imageLoader,
+        FyreDiagnostics& diagnostics);
+
+    ~LvglReconciler();
+
+    LvglReconciler(const LvglReconciler&) = delete;
+    LvglReconciler& operator=(const LvglReconciler&) = delete;
+
+    void mount(lv_obj_t* container, lv_group_t* focusGroup = nullptr);
+    void unmount();
+
+    void setCallbacks(ReconcilerCallbacks callbacks);
+    void setReducedMotion(bool reduced) noexcept { m_reducedMotion = reduced; }
+    void setFrozenSnapshotMode(bool frozen) noexcept { m_isFrozenSnapshot = frozen; }
+    void setLifecycleContext(LifecycleContextValues ctx) { m_lifecycleCtx = std::move(ctx); }
+
+    // Applies an atomic CommitApplyResult incrementally onto the mounted LVGL tree.
+    void reconcile(const FyreNodeStore& store, const CommitApplyResult& diff);
+
+    // Renders a full frozen FyreNodeSnapshot (with isFrozenSnapshot = true).
+    void renderSnapshot(const FyreNodeSnapshot& snapshot);
+
+    // Publishes real measured `lv_obj_get_coords()` & scroll metrics into GeometrySnapshot.
+    void syncGeometry(const FyreNodeStore& store, bridge::GeometrySnapshot& geometry);
+
+    [[nodiscard]] lv_obj_t* widgetForNode(bridge::NodeId nodeId) const;
+    [[nodiscard]] size_t mountedWidgetCount() const noexcept { return m_widgets.size(); }
+    [[nodiscard]] std::optional<AriaMetadata> ariaForNode(bridge::NodeId nodeId) const;
+
+    // Renders a headless software LVGL display frame directly to a real PNG file (via LodePNG).
+    static bool captureDisplayToPng(lv_display_t* display, const std::string& pngPath);
+
+private:
+    struct NodeBinding;
+    struct OwnedImageResource;
+    struct OwnedLinePoints;
+
+    void clearMountedTree();
+    lv_obj_t* buildSubtreeIterative(
+        const std::function<const FyreNode*(bridge::NodeId)>& lookup,
+        bridge::NodeId rootId,
+        lv_obj_t* parentObj);
+    lv_obj_t* createWidgetForNode(const FyreNode& node, lv_obj_t* parentObj, bool& outTransparentWrapper);
+    void syncNodePropsAndStyles(
+        const FyreNode& node,
+        lv_obj_t* obj,
+        const std::function<const FyreNode*(bridge::NodeId)>& lookup);
+    void applyModifiersToObject(
+        const FyreNode& node,
+        lv_obj_t* obj,
+        const std::function<const FyreNode*(bridge::NodeId)>& lookup);
+    void applySingleBuiltInModifier(
+        const ParsedModifierCall& call,
+        const FyreNode& node,
+        lv_obj_t* obj,
+        const std::function<const FyreNode*(bridge::NodeId)>& lookup);
+    void applyScrollRequest(const CommitApplyResult::ScrollRequest& req);
+    void applyFocusTarget(std::optional<bridge::NodeId> target);
+
+    void onObjectDeleted(bridge::NodeId nodeId, NodeBinding* binding);
+    void dispatchOrSuppressInput(const bridge::InputEvent& ev, bridge::NodeId nodeId, std::string_view tag);
+
+    const FyreElementRegistry& m_registry;
+    ModifierParser& m_modifierParser;
+    FyreFontRegistry& m_fontRegistry;
+    FyreImageLoader& m_imageLoader;
+    FyreDiagnostics& m_diagnostics;
+
+    lv_obj_t* m_container = nullptr;
+    lv_group_t* m_focusGroup = nullptr;
+    ReconcilerCallbacks m_callbacks;
+    bool m_reducedMotion = false;
+    bool m_isFrozenSnapshot = false;
+    bool m_suppressControlCallbacks = false;
+    bool m_suppressFocusCallbacks = false;
+    bool m_clearing = false;
+    LifecycleContextValues m_lifecycleCtx;
+
+    std::unordered_map<bridge::NodeId, lv_obj_t*> m_widgets;
+    std::unordered_map<bridge::NodeId, NodeBinding*> m_bindings;
+    std::unordered_map<bridge::NodeId, AriaMetadata> m_ariaMap;
+    std::unordered_map<bridge::NodeId, std::unique_ptr<OwnedImageResource>> m_imageResources;
+    std::unordered_map<bridge::NodeId, std::unique_ptr<OwnedLinePoints>> m_linePoints;
+};
+
+} // namespace fyre::lvgl
