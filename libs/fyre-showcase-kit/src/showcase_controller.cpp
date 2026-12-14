@@ -5,11 +5,36 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <iomanip>
 #include <sstream>
 #include <stdexcept>
 
 namespace fyre::showcase {
+
+namespace {
+
+std::string extractPathFromUrl(std::string_view url) {
+    if (url.empty()) return "/counter";
+    if (url.front() == '/') return std::string(url);
+    const size_t schemeEnd = url.find("://");
+    if (schemeEnd != std::string_view::npos) {
+        const size_t pathPos = url.find('/', schemeEnd + 3);
+        if (pathPos != std::string_view::npos) {
+            return std::string(url.substr(pathPos));
+        }
+        return "/";
+    }
+    return "/" + std::string(url);
+}
+
+std::string formatDecimal1(double v) {
+    std::ostringstream ss;
+    ss << std::fixed << std::setprecision(1) << v;
+    return ss.str();
+}
+
+} // namespace
 
 const std::vector<ShowcaseRouteInfo>& ShowcaseController::allRoutes() {
     static const std::vector<ShowcaseRouteInfo> kRoutes = {
@@ -85,6 +110,60 @@ ShowcaseController::~ShowcaseController() {
     }
 }
 
+void ShowcaseController::setOnRouteChanged(std::function<void(const std::string&)> cb) {
+    m_onRouteChanged = std::move(cb);
+}
+
+void ShowcaseController::setOnThemeChanged(std::function<void(bool darkMode)> cb) {
+    m_onThemeChanged = std::move(cb);
+}
+
+void ShowcaseController::updateElementTextById(std::string_view elementId, std::string newText) {
+    if (m_session == nullptr) {
+        return;
+    }
+    const auto tree = m_mockHostPtr->queryTabTree(m_session->tabId());
+    if (!tree.has_value()) {
+        return;
+    }
+    std::vector<const bridge::SubtreeNode*> stack{&*tree};
+    while (!stack.empty()) {
+        const bridge::SubtreeNode* cur = stack.back();
+        stack.pop_back();
+        if (cur->attribute("id") == elementId) {
+            for (const auto& ch : cur->children) {
+                if (ch.kind == bridge::NodeKind::Text) {
+                    (void)m_mockHostPtr->emitOps(
+                        m_session->tabId(),
+                        {bridge::RenderOp::setText(ch.id, std::move(newText))});
+                    return;
+                }
+            }
+            // Fallback: update text attribute if element had no text child
+            (void)m_mockHostPtr->emitOps(
+                m_session->tabId(),
+                {bridge::RenderOp::setAttribute(cur->id, "text", std::move(newText))});
+            return;
+        }
+        for (const auto& c : cur->children) {
+            stack.push_back(&c);
+        }
+    }
+}
+
+std::string ShowcaseController::formatFormSummary() const {
+    std::ostringstream ss;
+    ss << "Live ControlState: host=" << m_formHostname
+       << " | HVAC=" << (m_formHvacOn ? "ON" : "OFF")
+       << " | CAN=" << (m_formTelemetryOn ? "ON" : "OFF")
+       << " | Temp=" << m_formTemp << "C"
+       << " | Bright=" << m_formBrightness << "%"
+       << " | Fan=" << m_formFan << "%"
+       << " | Zone=" << m_formZone
+       << " | Date=" << m_formDate;
+    return ss.str();
+}
+
 std::string ShowcaseController::buildCounterVml() const {
     std::ostringstream ss;
     ss << "<!doctype lvgl+vml>\n<vml>\n  <head>\n    <title>Counter &amp; Overview</title>\n"
@@ -100,7 +179,7 @@ std::string ShowcaseController::buildCounterVml() const {
        << "      </Card>\n"
        << "      <Card class=\"hero-card\">\n"
        << "        <Heading level=\"2\">Interactive Counter (RenderOp Diffs)</Heading>\n"
-       << "        <Label id=\"counter-value\" style=\".text_font(32).text_color(#38bdf8)\">Count: " << m_counter << "</Label>\n"
+       << "        <Label id=\"counter-value\" style=\".text_font(32).text_color(#0284c7)\">Count: " << m_counter << "</Label>\n"
        << "        <HStack spacing=\"10\">\n"
        << "          <Button id=\"counter-dec\" variant=\"outlined\">-1</Button>\n"
        << "          <Button id=\"counter-inc\">+1 Increment</Button>\n"
@@ -131,7 +210,7 @@ std::string ShowcaseController::buildDeviceNativeVml(
         <HStack spacing="18">
           <Arc value="68" min="0" max="160" interactive="false" style=".arc_color(#38bdf8).arc_width(12)"/>
           <VStack spacing="6">
-            <Label style=".text_font(28).text_color(#f8fafc)">68 MPH | DRIVE</Label>
+            <Label style=".text_font(28)">68 MPH | DRIVE</Label>
             <Scale mode="horizontal" min="0" max="100" ticks="21" majorEvery="5"/>
             <Badge color="#22c55e">Rotary Encoder + CAN Keypad Active</Badge>
           </VStack>
@@ -169,7 +248,7 @@ std::string ShowcaseController::buildDeviceNativeVml(
         tailoredBlock = R"VML(
       <Card class="hero-card" style=".border_color(#6366f1).border_width(2)">
         <Heading level="2">Desktop SDL2 Simulator (1280x800)</Heading>
-        <Text class="muted">Full pointer, touch, rotary encoder, and keypad simulation active.</Text>
+        <Text class="muted">Full pointer, touch, mousewheel scrolling, resizable viewport, and keypad simulation active.</Text>
       </Card>)VML";
     }
 
@@ -185,7 +264,7 @@ std::string ShowcaseController::buildDeviceNativeVml(
        << "          <Badge color=\"#10b981\">" << dpi << " dpi | " << depth << "-bit | " << shape << "</Badge>\n"
        << "          <Badge color=\"#f97316\">encoder=" << encoder << " keypad=" << keypad << "</Badge>\n"
        << "        </HStack>\n"
-       << "        <Text style=\".text_font(12).text_color(#94a3b8)\">Accept: " << acceptHeader << "</Text>\n"
+       << "        <Text class=\"muted\" style=\".text_font(12)\">Accept: " << acceptHeader << "</Text>\n"
        << "      </Card>\n"
        << tailoredBlock << "\n"
        << "      <Card class=\"hero-card\">\n"
@@ -228,7 +307,7 @@ std::string ShowcaseController::buildVssVml() const {
       <Card class="hero-card inline-accent" data-accent="#f97316">
         <Heading level="3">Dynamic attr(data-accent) + @supports Probe</Heading>
         <Text class="muted">This card border resolves from data-accent="#f97316" via VSS 1.0 Phase 2 cascade; green border above proves @supports (.bg_color(#38bdf8)) probed true.</Text>
-        <HStack spacing="10">
+        <HStack spacing="12">
           <Button id="vss-toggle-theme">Toggle Dark / Light (@media)</Button>
           <Arc value="82" min="0" max="100" interactive="false" style=".arc_color(#38bdf8).arc_width(10)"/>
         </HStack>
@@ -236,6 +315,125 @@ std::string ShowcaseController::buildVssVml() const {
     </VStack>
   </body>
 </vml>)VML";
+}
+
+std::string ShowcaseController::buildButtonsVml() const {
+    std::ostringstream ss;
+    ss << "<!doctype lvgl+vml>\n<vml>\n  <head>\n    <title>Buttons, Menus &amp; Actions</title>\n"
+       << "    <link rel=\"stylesheet\" type=\"text/lvgl+vss\" href=\"/styles/lvgl.vss\"/>\n  </head>\n  <body>\n"
+       << "    <VStack class=\"page\" spacing=\"12\">\n"
+       << "      <Card class=\"hero-card\">\n"
+       << "        <Heading level=\"2\">Buttons, Menus &amp; Actions</Heading>\n"
+       << "        <Text class=\"muted\">Native lv_button variants, semantic roles, disabled state, dropdown menus, and PascalCase Link elements.</Text>\n"
+       << "      </Card>\n"
+       << "      <Card class=\"hero-card\">\n"
+       << "        <HStack spacing=\"10\">\n"
+       << "          <Button id=\"btn-primary\">Primary Action</Button>\n"
+       << "          <Button id=\"btn-tonal\" variant=\"tonal\">Tonal Action</Button>\n"
+       << "          <Button id=\"btn-outlined\" variant=\"outlined\">Outlined</Button>\n"
+       << "          <Button id=\"btn-plain\" variant=\"plain\">Plain</Button>\n"
+       << "          <Button id=\"btn-danger\" role=\"destructive\">Emergency Stop</Button>\n"
+       << "          <Button id=\"btn-disabled\" disabled=\"true\">Locked</Button>\n"
+       << "        </HStack>\n"
+       << "        <Divider/>\n"
+       << "        <HStack spacing=\"12\">\n"
+       << "          <Dropdown id=\"mode-menu\" options=\"Normal,Eco,Sport,Track,Diagnostic\" selected=\"0\"/>\n"
+       << "          <Link id=\"buttons-nav-link\" href=\"/navigation\">Jump to Navigation Stack</Link>\n"
+       << "          <Badge class=\"accent-pill\">LVGL 9.6</Badge>\n"
+       << "        </HStack>\n"
+       << "        <Label id=\"btn-status\">Action: " << m_lastButtonAction
+       << " (clicks: " << m_buttonClicks << ") | Drive Mode: " << m_driveMode << "</Label>\n"
+       << "      </Card>\n"
+       << "    </VStack>\n  </body>\n</vml>";
+    return ss.str();
+}
+
+std::string ShowcaseController::buildFormsVml() const {
+    std::ostringstream ss;
+    ss << "<!doctype lvgl+vml>\n<vml>\n  <head>\n    <title>Forms &amp; Controls</title>\n"
+       << "    <link rel=\"stylesheet\" type=\"text/lvgl+vss\" href=\"/styles/lvgl.vss\"/>\n  </head>\n  <body>\n"
+       << "    <VStack class=\"page\" spacing=\"12\">\n"
+       << "      <Card class=\"hero-card\">\n"
+       << "        <Heading level=\"2\">Forms &amp; Controls</Heading>\n"
+       << "        <Text class=\"muted\">Bidirectional LVGL 9 input controls synchronizing ControlState via EditControl without losing focus.</Text>\n"
+       << "        <Text id=\"form-status\">" << formatFormSummary() << "</Text>\n"
+       << "      </Card>\n"
+       << "      <Card class=\"hero-card\">\n"
+       << "        <HStack spacing=\"14\">\n"
+       << "          <TextField id=\"device-name\" value=\"" << m_formHostname << "\" placeholder=\"Device Hostname\"/>\n"
+       << "          <TextField id=\"pin-code\" value=\"4821\" password=\"true\" placeholder=\"PIN\"/>\n"
+       << "        </HStack>\n"
+       << "        <TextArea id=\"notes\" value=\"" << m_formNotes << "\" placeholder=\"Operator notes\"/>\n"
+       << "        <HStack spacing=\"16\">\n"
+       << "          <Switch id=\"hvac-switch\" isOn=\"" << (m_formHvacOn ? "true" : "false") << "\"/>\n"
+       << "          <Checkbox id=\"telemetry-cb\" checked=\"" << (m_formTelemetryOn ? "true" : "false") << "\" label=\"Stream CAN Telemetry\"/>\n"
+       << "          <Spinbox id=\"temp-spin\" value=\"" << m_formTemp << "\" min=\"16\" max=\"30\" digits=\"2\"/>\n"
+       << "        </HStack>\n"
+       << "        <HStack spacing=\"16\">\n"
+       << "          <Slider id=\"brightness-slider\" value=\"" << m_formBrightness << "\" in=\"0...100\"/>\n"
+       << "          <Arc id=\"fan-arc\" value=\"" << m_formFan << "\" min=\"0\" max=\"100\" style=\".arc_color(#38bdf8).arc_width(10)\"/>\n"
+       << "          <Roller id=\"zone-roller\" options=\"Zone A,Zone B,Zone C,Lobby\" selected=\"1\"/>\n"
+       << "        </HStack>\n"
+       << "        <Calendar id=\"maint-cal\" year=\"2026\" month=\"12\" day=\"13\"/>\n"
+       << "      </Card>\n"
+       << "    </VStack>\n  </body>\n</vml>";
+    return ss.str();
+}
+
+std::string ShowcaseController::buildCollectionsVml() const {
+    std::ostringstream ss;
+    ss << "<!doctype lvgl+vml>\n<vml>\n  <head>\n    <title>Lists, Tables &amp; Collections</title>\n"
+       << "    <link rel=\"stylesheet\" type=\"text/lvgl+vss\" href=\"/styles/lvgl.vss\"/>\n  </head>\n  <body>\n"
+       << "    <VStack class=\"page\" spacing=\"12\">\n"
+       << "      <Card class=\"hero-card\">\n"
+       << "        <Heading level=\"2\">Lists, Tables &amp; Collections</Heading>\n"
+       << "        <Text class=\"muted\">Native lv_table telemetry grid, interactive ListItem rows, and TabView segments.</Text>\n"
+       << "        <Label id=\"collection-status\">" << m_collectionStatus << "</Label>\n"
+       << "      </Card>\n"
+       << "      <Card class=\"hero-card\">\n"
+       << "        <Table id=\"sensor-table\" headers=\"Node,Bus,Temp,Status\" data=\"MCU-01,SPI0,42C,OK;HMI-02,I2C1,38C,OK;BMS-03,CAN0,35C,OK\"/>\n"
+       << "      </Card>\n"
+       << "      <TabView id=\"collection-tabs\">\n"
+       << "        <Tab title=\"Sensors\">\n"
+       << "          <List>\n"
+       << "            <ListItem id=\"item-1\" title=\"IMU-6050 Accelerometer\" subtitle=\"100 Hz | I2C0\"/>\n"
+       << "            <ListItem id=\"item-2\" title=\"BME-280 Environmental\" subtitle=\"2 Hz | I2C1\"/>\n"
+       << "          </List>\n"
+       << "        </Tab>\n"
+       << "        <Tab title=\"Actuators\">\n"
+       << "          <List>\n"
+       << "            <ListItem id=\"item-3\" title=\"PWM Fan Controller\" subtitle=\"65% duty cycle\"/>\n"
+       << "            <ListItem id=\"item-4\" title=\"Haptic Linear Resonant Driver\" subtitle=\"175 Hz nominal\"/>\n"
+       << "          </List>\n"
+       << "        </Tab>\n"
+       << "      </TabView>\n"
+       << "    </VStack>\n  </body>\n</vml>";
+    return ss.str();
+}
+
+std::string ShowcaseController::buildAnimationsVml() const {
+    std::ostringstream ss;
+    ss << "<!doctype lvgl+vml>\n<vml>\n  <head>\n    <title>Motion &amp; Animations</title>\n"
+       << "    <link rel=\"stylesheet\" type=\"text/lvgl+vss\" href=\"/styles/lvgl.vss\"/>\n  </head>\n  <body>\n"
+       << "    <VStack class=\"page\" spacing=\"12\">\n"
+       << "      <Card class=\"hero-card\">\n"
+       << "        <Heading level=\"2\">Motion &amp; Reduced-Motion Sync</Heading>\n"
+       << "        <Text class=\"muted\">Live lv_anim_t gauge sweeps, translating indicator bars, and spinners pause immediately when reduced-motion is toggled.</Text>\n"
+       << "      </Card>\n"
+       << "      <Card class=\"hero-card\">\n"
+       << "        <HStack spacing=\"20\">\n"
+       << "          <Spinner id=\"motion-spinner\" animTime=\"900\"/>\n"
+       << "          <Arc id=\"motion-arc\" value=\"74\" min=\"0\" max=\"100\" interactive=\"false\" animate=\"true\" style=\".arc_color(#a855f7).arc_width(10).anim_time(250)\"/>\n"
+       << "          <RoundedRectangle id=\"motion-rect\" width=\"120\" height=\"44\" cornerRadius=\"12\" fill=\"#0ea5e9\" animate=\"true\" style=\".anim_time(200)\"/>\n"
+       << "        </HStack>\n"
+       << "        <HStack spacing=\"12\">\n"
+       << "          <Button id=\"toggle-reduced-motion\">Toggle Reduced Motion</Button>\n"
+       << "          <Badge id=\"motion-status\" color=\"" << (m_reducedMotion ? "#f59e0b" : "#22c55e") << "\">"
+       << (m_reducedMotion ? "Motion: REDUCED (Paused)" : "Motion: ACTIVE") << "</Badge>\n"
+       << "        </HStack>\n"
+       << "      </Card>\n"
+       << "    </VStack>\n  </body>\n</vml>";
+    return ss.str();
 }
 
 std::string ShowcaseController::buildBenchmarkVml() const {
@@ -249,9 +447,9 @@ std::string ShowcaseController::buildBenchmarkVml() const {
        << "        <Text class=\"muted\">Live incremental RenderOp burst across 20 LVGL rows measuring commit-to-reconcile latency.</Text>\n"
        << "        <HStack spacing=\"10\">\n"
        << "          <Button id=\"bench-run\">Run 200-Op Burst</Button>\n"
-       << "          <Badge color=\"#22c55e\">p50: " << m_lastBench.p50Us << " us</Badge>\n"
-       << "          <Badge color=\"#38bdf8\">p95: " << m_lastBench.p95Us << " us</Badge>\n"
-       << "          <Badge color=\"#a855f7\">total: " << m_lastBench.totalUs << " us</Badge>\n"
+       << "          <Badge id=\"bench-p50\" color=\"#22c55e\">p50: " << m_lastBench.p50Us << " us</Badge>\n"
+       << "          <Badge id=\"bench-p95\" color=\"#38bdf8\">p95: " << m_lastBench.p95Us << " us</Badge>\n"
+       << "          <Badge id=\"bench-total\" color=\"#a855f7\">total: " << m_lastBench.totalUs << " us</Badge>\n"
        << "        </HStack>\n"
        << "      </Card>\n"
        << "      <Card class=\"hero-card\" id=\"bench-list\">\n";
@@ -292,6 +490,38 @@ void ShowcaseController::registerAllRoutesAndStylesheets() {
         true);
 
     (void)m_mockHostPtr->registerDynamicRoute(
+        "/buttons",
+        [this](std::string_view, std::string_view, const bridge::ClientProfile&) {
+            m_lastRenderedVml = buildButtonsVml();
+            return m_lastRenderedVml;
+        },
+        true);
+
+    (void)m_mockHostPtr->registerDynamicRoute(
+        "/forms",
+        [this](std::string_view, std::string_view, const bridge::ClientProfile&) {
+            m_lastRenderedVml = buildFormsVml();
+            return m_lastRenderedVml;
+        },
+        true);
+
+    (void)m_mockHostPtr->registerDynamicRoute(
+        "/collections",
+        [this](std::string_view, std::string_view, const bridge::ClientProfile&) {
+            m_lastRenderedVml = buildCollectionsVml();
+            return m_lastRenderedVml;
+        },
+        true);
+
+    (void)m_mockHostPtr->registerDynamicRoute(
+        "/animations",
+        [this](std::string_view, std::string_view, const bridge::ClientProfile&) {
+            m_lastRenderedVml = buildAnimationsVml();
+            return m_lastRenderedVml;
+        },
+        true);
+
+    (void)m_mockHostPtr->registerDynamicRoute(
         "/benchmark",
         [this](std::string_view, std::string_view, const bridge::ClientProfile&) {
             m_lastRenderedVml = buildBenchmarkVml();
@@ -301,13 +531,9 @@ void ShowcaseController::registerAllRoutesAndStylesheets() {
 
     const std::vector<std::string> staticPaths = {
         "/typography",
-        "/buttons",
-        "/forms",
         "/indicators",
         "/layout",
-        "/collections",
         "/graphics",
-        "/animations",
         "/media",
         "/navigation",
         "/navigation/detail-1",
@@ -333,17 +559,30 @@ void ShowcaseController::registerAllRoutesAndStylesheets() {
         "Service Temporarily Unavailable (simulated HTTP 503)",
         false);
 
-    // Wire interactive input hook so clicking VML buttons updates live DOM via crane-mock RenderOps!
+    // Observe dialog responses so /navigation displays live Prompt / Confirm / Alert results!
+    m_mockHostPtr->setDialogHook([this](uint64_t reqId, const bridge::DialogResponse& resp) {
+        std::ostringstream ss;
+        ss << "Last dialog #" << reqId << ": " << (resp.accepted ? "Accepted" : "Cancelled");
+        if (resp.text.has_value() && !resp.text->empty()) {
+            ss << " (\"" << *resp.text << "\")";
+        }
+        m_lastNavDialogStatus = ss.str();
+        if (m_currentRoute == "/navigation") {
+            updateElementTextById("nav-status", m_lastNavDialogStatus);
+        }
+    });
+
+    // Wire interactive input hook so clicking VML buttons & editing controls mutates live DOM!
     m_mockHostPtr->setInputHook([this](bridge::TabId tabId, const bridge::InputEvent& ev) {
         if (m_session == nullptr || tabId != m_session->tabId()) {
             return;
         }
-        if (ev.tag == bridge::InputEvent::Tag::Activate) {
-            const lvgl::FyreNode* node = m_session->nodeStore().findNode(ev.nodeId);
-            if (node == nullptr) return;
-            const auto idAttr = node->attribute("id");
-            if (!idAttr.has_value()) return;
+        const lvgl::FyreNode* node = m_session->nodeStore().findNode(ev.nodeId);
+        if (node == nullptr) return;
+        const auto idAttr = node->attribute("id");
+        if (!idAttr.has_value()) return;
 
+        if (ev.tag == bridge::InputEvent::Tag::Activate) {
             if (*idAttr == "counter-inc") {
                 incrementCounter(1);
             } else if (*idAttr == "counter-dec") {
@@ -364,12 +603,39 @@ void ShowcaseController::registerAllRoutesAndStylesheets() {
                 toggleColorScheme();
             } else if (*idAttr == "toggle-reduced-motion") {
                 toggleReducedMotion();
+            } else if (*idAttr == "btn-primary" || *idAttr == "btn-tonal"
+                       || *idAttr == "btn-outlined" || *idAttr == "btn-plain"
+                       || *idAttr == "btn-danger") {
+                ++m_buttonClicks;
+                if (*idAttr == "btn-primary") m_lastButtonAction = "Primary Action";
+                else if (*idAttr == "btn-tonal") m_lastButtonAction = "Tonal Action";
+                else if (*idAttr == "btn-outlined") m_lastButtonAction = "Outlined Action";
+                else if (*idAttr == "btn-plain") m_lastButtonAction = "Plain Action";
+                else m_lastButtonAction = "Emergency Stop";
+                updateElementTextById(
+                    "btn-status",
+                    "Action: " + m_lastButtonAction + " (clicks: " + std::to_string(m_buttonClicks)
+                        + ") | Drive Mode: " + m_driveMode);
+            } else if (*idAttr == "item-1" || *idAttr == "item-2"
+                       || *idAttr == "item-3" || *idAttr == "item-4") {
+                const std::string title(node->attribute("title").value_or(*idAttr));
+                m_collectionStatus = "Selected Item: " + title;
+                updateElementTextById("collection-status", m_collectionStatus);
             } else if (*idAttr == "nav-alert") {
                 m_mockHostPtr->emitDialog(bridge::DialogRequest{
                     101, tabId, bridge::DialogKind::Alert, "Native LVGL lv_msgbox Alert!", ""});
             } else if (*idAttr == "nav-confirm") {
                 m_mockHostPtr->emitDialog(bridge::DialogRequest{
                     102, tabId, bridge::DialogKind::Confirm, "Confirm firmware reboot?", ""});
+            } else if (*idAttr == "nav-prompt") {
+                m_mockHostPtr->emitDialog(bridge::DialogRequest{
+                    103, tabId, bridge::DialogKind::Prompt, "Enter new device hostname:", m_formHostname});
+            } else if (*idAttr == "nav-sheet") {
+                m_session->presentSheet("https://fyre.local/navigation/sheet", "Diagnostics Sheet");
+                updateElementTextById("nav-status", "Presented Sheet modal on lv_layer_top");
+            } else if (*idAttr == "nav-cover") {
+                m_session->presentFullScreenCover("https://fyre.local/navigation/cover", "Full Screen Inspector");
+                updateElementTextById("nav-status", "Presented FullScreenCover modal on lv_layer_top");
             } else if (*idAttr == "sim-offline") {
                 m_mockHostPtr->simulateConnectionState(
                     tabId, bridge::ConnectionState::disconnected("Simulated link loss"));
@@ -377,6 +643,44 @@ void ShowcaseController::registerAllRoutesAndStylesheets() {
                 m_session->navigate("https://fyre.local/offline-503");
             } else if (*idAttr == "bench-run") {
                 (void)run200OpCommitBurst();
+            }
+        } else if (ev.tag == bridge::InputEvent::Tag::EditControl) {
+            if (*idAttr == "mode-menu" && !ev.controlState.listValues.empty()) {
+                m_driveMode = ev.controlState.listValues.front();
+                updateElementTextById(
+                    "btn-status",
+                    "Action: " + m_lastButtonAction + " (clicks: " + std::to_string(m_buttonClicks)
+                        + ") | Drive Mode: " + m_driveMode);
+            } else if (*idAttr == "collection-tabs" && !ev.controlState.listValues.empty()) {
+                m_collectionStatus = "Active Tab: " + ev.controlState.listValues.front();
+                updateElementTextById("collection-status", m_collectionStatus);
+            } else if (*idAttr == "device-name" && ev.controlState.schema == bridge::ControlStateSchema::Text) {
+                m_formHostname = ev.controlState.textValue;
+                updateElementTextById("form-status", formatFormSummary());
+            } else if (*idAttr == "notes" && ev.controlState.schema == bridge::ControlStateSchema::Text) {
+                m_formNotes = ev.controlState.textValue;
+                updateElementTextById("form-status", formatFormSummary());
+            } else if (*idAttr == "hvac-switch" && ev.controlState.schema == bridge::ControlStateSchema::Checked) {
+                m_formHvacOn = ev.controlState.checkedValue;
+                updateElementTextById("form-status", formatFormSummary());
+            } else if (*idAttr == "telemetry-cb" && ev.controlState.schema == bridge::ControlStateSchema::Checked) {
+                m_formTelemetryOn = ev.controlState.checkedValue;
+                updateElementTextById("form-status", formatFormSummary());
+            } else if (*idAttr == "temp-spin" && ev.controlState.schema == bridge::ControlStateSchema::Numeric) {
+                m_formTemp = static_cast<int>(std::lround(ev.controlState.numericValue));
+                updateElementTextById("form-status", formatFormSummary());
+            } else if (*idAttr == "brightness-slider" && ev.controlState.schema == bridge::ControlStateSchema::Numeric) {
+                m_formBrightness = static_cast<int>(std::lround(ev.controlState.numericValue));
+                updateElementTextById("form-status", formatFormSummary());
+            } else if (*idAttr == "fan-arc" && ev.controlState.schema == bridge::ControlStateSchema::Numeric) {
+                m_formFan = static_cast<int>(std::lround(ev.controlState.numericValue));
+                updateElementTextById("form-status", formatFormSummary());
+            } else if (*idAttr == "zone-roller" && !ev.controlState.listValues.empty()) {
+                m_formZone = ev.controlState.listValues.front();
+                updateElementTextById("form-status", formatFormSummary());
+            } else if (*idAttr == "maint-cal" && ev.controlState.schema == bridge::ControlStateSchema::Date) {
+                m_formDate = ev.controlState.textValue;
+                updateElementTextById("form-status", formatFormSummary());
             }
         }
     });
@@ -390,6 +694,26 @@ bool ShowcaseController::start(std::string_view initialRoute) {
     if (m_session == nullptr) {
         return false;
     }
+
+    // Keep ShowcaseController + ShellState synced on EVERY navigation (including <Link>, <NavigationLink>, back, popToRoot)!
+    m_session->setOnNavigationCallback([this](const bridge::NavigationEvent& ev) {
+        const std::string path = extractPathFromUrl(ev.url);
+        m_currentRoute = path;
+        if (!m_lastRenderedVml.empty()) {
+            bridge::NodeId cursor = 1;
+            const auto env = bridge::parseVmlEnvelope(m_lastRenderedVml, cursor);
+            if (env.ok() && !env.envelope->lifecycleTemplates.empty()) {
+                m_engine->lifecycleStore().updateFromLiveHead(
+                    ev.url,
+                    env.envelope->lifecycleTemplates,
+                    &m_engine->diagnostics());
+            }
+        }
+        if (m_onRouteChanged) {
+            m_onRouteChanged(m_currentRoute);
+        }
+    });
+
     navigateTo(initialRoute.empty() ? "/counter" : initialRoute);
     return true;
 }
@@ -410,18 +734,6 @@ void ShowcaseController::navigateTo(std::string_view routePath) {
     }
     m_currentRoute = normalized;
     m_session->navigate("https://fyre.local" + normalized);
-
-    // Extract & cache Tier-1/Tier-2 lifecycle templates from live `<head>` when present!
-    if (!m_lastRenderedVml.empty()) {
-        bridge::NodeId cursor = 1;
-        const auto env = bridge::parseVmlEnvelope(m_lastRenderedVml, cursor);
-        if (env.ok() && !env.envelope->lifecycleTemplates.empty()) {
-            m_engine->lifecycleStore().updateFromLiveHead(
-                "https://fyre.local" + normalized,
-                env.envelope->lifecycleTemplates,
-                &m_engine->diagnostics());
-        }
-    }
 }
 
 void ShowcaseController::setTargetPreset(bridge::LvglTargetPreset preset) {
@@ -435,14 +747,24 @@ void ShowcaseController::setTargetPreset(bridge::LvglTargetPreset preset) {
     }
 }
 
-void ShowcaseController::toggleColorScheme() {
-    m_darkMode = !m_darkMode;
+void ShowcaseController::setDarkMode(bool darkMode) {
+    if (m_darkMode == darkMode) {
+        return;
+    }
+    m_darkMode = darkMode;
     bridge::ClientProfile prof = m_engine->clientProfile();
     prof.setParam("color-scheme", m_darkMode ? "dark" : "light");
     m_engine->setClientProfile(std::move(prof));
+    if (m_onThemeChanged) {
+        m_onThemeChanged(m_darkMode);
+    }
     if (m_session != nullptr) {
         m_session->reload();
     }
+}
+
+void ShowcaseController::toggleColorScheme() {
+    setDarkMode(!m_darkMode);
 }
 
 void ShowcaseController::toggleReducedMotion() {
@@ -450,6 +772,11 @@ void ShowcaseController::toggleReducedMotion() {
     bridge::UserPreferences prefs = m_engine->preferences();
     prefs.reducedMotion = m_reducedMotion;
     m_engine->setPreferences(prefs);
+    if (m_currentRoute == "/animations") {
+        updateElementTextById(
+            "motion-status",
+            m_reducedMotion ? "Motion: REDUCED (Paused)" : "Motion: ACTIVE");
+    }
 }
 
 void ShowcaseController::incrementCounter(int delta) {
@@ -457,30 +784,7 @@ void ShowcaseController::incrementCounter(int delta) {
     if (m_session == nullptr || m_currentRoute != "/counter") {
         return;
     }
-    // Emit true incremental RenderOp::SetText diff on the counter label's text child!
-    const auto tree = m_mockHostPtr->queryTabTree(m_session->tabId());
-    if (!tree.has_value()) {
-        return;
-    }
-    // Find node with id="counter-value" iteratively
-    std::vector<const bridge::SubtreeNode*> stack;
-    stack.push_back(&*tree);
-    while (!stack.empty()) {
-        const bridge::SubtreeNode* cur = stack.back();
-        stack.pop_back();
-        if (cur->attribute("id") == "counter-value") {
-            if (!cur->children.empty() && cur->children.front().kind == bridge::NodeKind::Text) {
-                const std::string nextTxt = "Count: " + std::to_string(m_counter);
-                (void)m_mockHostPtr->emitOps(
-                    m_session->tabId(),
-                    {bridge::RenderOp::setText(cur->children.front().id, nextTxt)});
-                return;
-            }
-        }
-        for (const auto& c : cur->children) {
-            stack.push_back(&c);
-        }
-    }
+    updateElementTextById("counter-value", "Count: " + std::to_string(m_counter));
 }
 
 BenchmarkMetrics ShowcaseController::run200OpCommitBurst() {
@@ -496,8 +800,7 @@ BenchmarkMetrics ShowcaseController::run200OpCommitBurst() {
     const auto tree = m_mockHostPtr->queryTabTree(m_session->tabId());
     std::vector<bridge::NodeId> rowTextIds;
     if (tree.has_value()) {
-        std::vector<const bridge::SubtreeNode*> stack;
-        stack.push_back(&*tree);
+        std::vector<const bridge::SubtreeNode*> stack{&*tree};
         while (!stack.empty()) {
             const bridge::SubtreeNode* cur = stack.back();
             stack.pop_back();
@@ -587,6 +890,12 @@ BenchmarkMetrics ShowcaseController::run200OpCommitBurst() {
     }
 
     m_lastBench = metrics;
+
+    // Live incremental update of p50 / p95 / total badges right on /benchmark!
+    updateElementTextById("bench-p50", "p50: " + formatDecimal1(metrics.p50Us) + " us");
+    updateElementTextById("bench-p95", "p95: " + formatDecimal1(metrics.p95Us) + " us");
+    updateElementTextById("bench-total", "total: " + formatDecimal1(metrics.totalUs) + " us");
+
     return metrics;
 }
 
@@ -603,29 +912,31 @@ std::string ShowcaseController::tokensVssSource() const {
 }
 
 bool ShowcaseController::copySourceTabToClipboard(int tabIndex) {
-    std::string text;
-    if (tabIndex == 0) text = currentVmlSource();
-    else if (tabIndex == 1) text = lvglVssSource();
-    else text = tokensVssSource();
+    std::string payload;
+    if (tabIndex == 0) payload = currentVmlSource();
+    else if (tabIndex == 1) payload = lvglVssSource();
+    else payload = tokensVssSource();
 
     std::string escaped;
-    escaped.reserve(text.size() + 16);
-    for (char c : text) {
-        if (c == '"') escaped += "\\\"";
-        else if (c == '\\') escaped += "\\\\";
-        else if (c == '\n') escaped += "\\n";
-        else if (c == '\r') escaped += "\\r";
-        else if (c == '\t') escaped += "\\t";
-        else escaped.push_back(c);
+    escaped.reserve(payload.size() + 32);
+    escaped += R"({"text":")";
+    for (unsigned char c : payload) {
+        switch (c) {
+        case '"': escaped += "\\\""; break;
+        case '\\': escaped += "\\\\"; break;
+        case '\n': escaped += "\\n"; break;
+        case '\r': escaped += "\\r"; break;
+        case '\t': escaped += "\\t"; break;
+        default:
+            if (c >= 0x20u) escaped.push_back(static_cast<char>(c));
+            break;
+        }
     }
+    escaped += "\"}";
 
-    std::string out;
-    const auto st = m_engine->host().invokeCapability(
-        "fyre.clipboard",
-        "write",
-        "{\"text\":\"" + escaped + "\"}",
-        out);
-    return st == bridge::Status::Ok && out.find("\"ok\":true") != std::string::npos;
+    std::string result;
+    return m_engine->host().invokeCapability("fyre.clipboard", "write", escaped, result)
+        == bridge::Status::Ok;
 }
 
 } // namespace fyre::showcase

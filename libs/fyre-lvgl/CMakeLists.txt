@@ -27,6 +27,7 @@ add_library(fyre_lvgl STATIC
     src/image_loader.cpp
     src/aria_focus.cpp
     src/lvgl_reconciler.cpp
+    src/lvgl_modifiers.cpp
     src/tab_session.cpp
     src/engine.cpp
     src/devtools.cpp

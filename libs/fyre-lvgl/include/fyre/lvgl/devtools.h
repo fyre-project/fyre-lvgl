@@ -60,6 +60,8 @@ public:
 
     [[nodiscard]] bool isActive() const noexcept { return m_info.active; }
     [[nodiscard]] const bridge::DevToolsInfo& info() const noexcept { return m_info; }
+    void setHighlightOverlay(FyreNodeHighlightOverlay* overlay) noexcept { m_highlightOverlay = overlay; }
+    [[nodiscard]] std::optional<bridge::NodeId> highlightedNodeId() const noexcept { return m_highlightedNode; }
 
     // Handles MCP JSON-RPC tool invocations: fyre.getManifest, fyre.getTree, fyre.getGeometry,
     // fyre.getDiagnostics, fyre.highlightNode, fyre.invokeCapability, fyre.invokeFunction.
@@ -71,6 +73,7 @@ public:
 private:
     FyreEngine& m_engine;
     bridge::DevToolsInfo m_info;
+    FyreNodeHighlightOverlay* m_highlightOverlay = nullptr;
     std::optional<bridge::NodeId> m_highlightedNode;
 };
 

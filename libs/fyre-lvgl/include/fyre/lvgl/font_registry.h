@@ -10,6 +10,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 struct _lv_font_t;
@@ -23,8 +24,9 @@ struct RegisteredFontFace {
     bridge::FontStyle style = bridge::FontStyle::Normal;
     bridge::FontDisplay display = bridge::FontDisplay::Swap;
     std::vector<uint8_t> sfntBytes;
-    lv_font_t* lvglFont = nullptr; // created lazily or at default size via TinyTTF
-    int32_t pixelSize = 14;
+    lv_font_t* lvglFont = nullptr; // default-size TinyTTF instance (owned via sizedFonts)
+    int32_t pixelSize = 16;
+    mutable std::unordered_map<int32_t, lv_font_t*> sizedFonts;
 };
 
 // Remote & inline `<FontFace>` / `@font-face` registry (`SPEC.md` §10.1).
@@ -55,16 +57,17 @@ public:
         bridge::FontStyle style,
         bridge::FontDisplay display,
         std::vector<uint8_t> bytes,
-        int32_t pixelSize = 14,
+        int32_t pixelSize = 16,
         FyreDiagnostics* diag = nullptr,
         std::string_view nodeSummary = {});
 
-    // CSS Fonts Level 4 family/weight/slant match; falls back to LVGL built-in Montserrat scale.
+    // CSS Fonts Level 4 family/weight/slant match respecting requested pixelSize;
+    // falls back to LVGL built-in Montserrat scale.
     [[nodiscard]] const lv_font_t* resolveFont(
         std::string_view family,
         uint16_t weight = 400,
         bridge::FontStyle style = bridge::FontStyle::Normal,
-        int32_t pixelSize = 14) const;
+        int32_t pixelSize = 16) const;
 
     [[nodiscard]] static const lv_font_t* builtInFontForSize(int32_t pixelSize) noexcept;
     [[nodiscard]] bool hasRegisteredFamily(std::string_view family) const;
@@ -74,7 +77,8 @@ public:
 private:
     mutable std::mutex m_mutex;
     std::shared_ptr<FyreFontResourceFetcher> m_fetcher;
-    std::vector<RegisteredFontFace> m_faces;
+    // Heap-allocated faces ensure sfntBytes.data() stays address-stable for lv_tiny_ttf_create_data.
+    std::vector<std::unique_ptr<RegisteredFontFace>> m_faces;
 };
 
 } // namespace fyre::lvgl

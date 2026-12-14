@@ -1,8 +1,6 @@
-#include "fyre/lvgl/lvgl_reconciler.h"
+#include "lvgl_reconciler_internal.h"
 
 #include "fyre/lvgl/safe_attributes.h"
-
-#include <lvgl.h>
 
 extern "C" {
 unsigned lodepng_encode32(
@@ -16,40 +14,16 @@ unsigned lodepng_encode32(
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <sstream>
 
 namespace fyre::lvgl {
 
-struct LvglReconciler::NodeBinding {
-    LvglReconciler* reconciler = nullptr;
-    bridge::NodeId nodeId = bridge::kInvalidNodeId;
-    std::string tagName;
-    bool alive = true;
-};
-
-struct LvglReconciler::OwnedImageResource {
-    std::shared_ptr<const DecodedImageBuffer> pixels;
-    lv_image_dsc_t dsc{};
-};
-
-struct LvglReconciler::OwnedLinePoints {
-    std::vector<lv_point_precise_t> points;
-};
+using namespace reconciler_detail;
 
 namespace {
-
-lv_color_t argbToLvColor(uint32_t argb) noexcept {
-    return lv_color_make(
-        static_cast<uint8_t>((argb >> 16u) & 0xFFu),
-        static_cast<uint8_t>((argb >> 8u) & 0xFFu),
-        static_cast<uint8_t>(argb & 0xFFu));
-}
-
-lv_opa_t alphaToLvOpa(uint32_t argb) noexcept {
-    return static_cast<lv_opa_t>((argb >> 24u) & 0xFFu);
-}
 
 std::string collectTextFromLookup(
     const FyreNode& node,
@@ -88,16 +62,29 @@ std::string collectTextFromLookup(
     return out;
 }
 
-lv_obj_t* findOrCreateInnerLabel(lv_obj_t* parent) {
+bool hasNonTemplateElementChildren(
+    const FyreNode& node,
+    const std::function<const FyreNode*(bridge::NodeId)>& lookup) {
+    for (bridge::NodeId cid : node.childIds) {
+        const FyreNode* ch = lookup(cid);
+        if (ch != nullptr && ch->kind == bridge::NodeKind::Element && !ch->attribute("template").has_value()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+lv_obj_t* findOrCreateInnerLabel(lv_obj_t* parent, uint32_t defaultRgb) {
     const uint32_t cnt = lv_obj_get_child_count(parent);
     for (uint32_t i = 0; i < cnt; ++i) {
         lv_obj_t* child = lv_obj_get_child(parent, static_cast<int32_t>(i));
         if (lv_obj_check_type(child, &lv_label_class) && lv_obj_get_user_data(child) == nullptr) {
+            lv_obj_set_style_text_color(child, lv_color_hex(defaultRgb), LV_PART_MAIN);
             return child;
         }
     }
     lv_obj_t* lbl = lv_label_create(parent);
-    lv_obj_set_style_text_color(lbl, lv_color_hex(0xF8FAFC), LV_PART_MAIN);
+    lv_obj_set_style_text_color(lbl, lv_color_hex(defaultRgb), LV_PART_MAIN);
     lv_obj_center(lbl);
     return lbl;
 }
@@ -119,44 +106,12 @@ std::vector<std::string> splitCsv(std::string_view s, char delim) {
     return out;
 }
 
-const FyreNode* findTemplateSlotChild(
-    const FyreNode& node,
-    std::string_view slotName,
-    const std::function<const FyreNode*(bridge::NodeId)>& lookup) {
-    for (bridge::NodeId cid : node.childIds) {
-        const FyreNode* child = lookup(cid);
-        if (child != nullptr && child->attribute("template") == slotName) {
-            return child;
-        }
-    }
-    return nullptr;
+bool isPureTextLeaf(std::string_view tag) {
+    return tag == "Label" || tag == "Text" || tag == "Heading" || tag == "Title" || tag == "Checkbox";
 }
 
-lv_align_t parseLvAlign(std::string_view v) {
-    if (!v.empty() && v.front() == '.') v.remove_prefix(1);
-    if (v == "top_left" || v == "topLeading") return LV_ALIGN_TOP_LEFT;
-    if (v == "top_mid" || v == "top") return LV_ALIGN_TOP_MID;
-    if (v == "top_right" || v == "topTrailing") return LV_ALIGN_TOP_RIGHT;
-    if (v == "bottom_left" || v == "bottomLeading") return LV_ALIGN_BOTTOM_LEFT;
-    if (v == "bottom_mid" || v == "bottom") return LV_ALIGN_BOTTOM_MID;
-    if (v == "bottom_right" || v == "bottomTrailing") return LV_ALIGN_BOTTOM_RIGHT;
-    if (v == "left_mid" || v == "leading" || v == "left") return LV_ALIGN_LEFT_MID;
-    if (v == "right_mid" || v == "trailing" || v == "right") return LV_ALIGN_RIGHT_MID;
-    return LV_ALIGN_CENTER;
-}
-
-lv_text_align_t parseLvTextAlign(std::string_view v) {
-    if (!v.empty() && v.front() == '.') v.remove_prefix(1);
-    if (v == "center") return LV_TEXT_ALIGN_CENTER;
-    if (v == "right" || v == "trailing") return LV_TEXT_ALIGN_RIGHT;
-    if (v == "left" || v == "leading") return LV_TEXT_ALIGN_LEFT;
-    return LV_TEXT_ALIGN_AUTO;
-}
-
-bool isLeafTextCarrier(std::string_view tag) {
-    return tag == "Label" || tag == "Text" || tag == "Heading" || tag == "Title"
-        || tag == "Button" || tag == "Link" || tag == "NavigationLink"
-        || tag == "Badge" || tag == "Checkbox";
+bool isButtonLikeCarrier(std::string_view tag) {
+    return tag == "Button" || tag == "Link" || tag == "NavigationLink" || tag == "Badge";
 }
 
 bool isFocusableControl(std::string_view tag) {
@@ -164,6 +119,149 @@ bool isFocusableControl(std::string_view tag) {
         || tag == "Slider" || tag == "Arc" || tag == "Roller" || tag == "Dropdown"
         || tag == "Spinbox" || tag == "TextArea" || tag == "TextField"
         || tag == "Link" || tag == "NavigationLink" || tag == "ListItem";
+}
+
+bool shouldScaleFloatRange(double lo, double hi, double val, std::optional<std::string_view> stepAttr) {
+    const double span = std::abs(hi - lo);
+    if (span > 0.0 && span <= 10.0) {
+        return true;
+    }
+    auto hasFrac = [](double x) { return std::abs(x - std::round(x)) > 1e-6; };
+    if (hasFrac(lo) || hasFrac(hi) || hasFrac(val)) {
+        return true;
+    }
+    if (stepAttr.has_value() && stepAttr->find('.') != std::string_view::npos) {
+        return true;
+    }
+    return false;
+}
+
+bool parseIsoDate(std::string_view s, uint32_t& y, uint32_t& m, uint32_t& d) {
+    unsigned yy = 0, mm = 0, dd = 0;
+    std::string buf(s);
+    if (std::sscanf(buf.c_str(), "%u-%u-%u", &yy, &mm, &dd) == 3
+        && yy >= 1970 && yy <= 2200 && mm >= 1 && mm <= 12 && dd >= 1 && dd <= 31) {
+        y = yy;
+        m = mm;
+        d = dd;
+        return true;
+    }
+    return false;
+}
+
+void arcPulseAnimExecCb(void* var, int32_t v) {
+    auto* obj = static_cast<lv_obj_t*>(var);
+    if (obj != nullptr) {
+        lv_arc_set_value(obj, v);
+    }
+}
+
+void rectTranslateAnimExecCb(void* var, int32_t v) {
+    auto* obj = static_cast<lv_obj_t*>(var);
+    if (obj != nullptr) {
+        lv_obj_set_style_translate_x(obj, v, LV_PART_MAIN);
+    }
+}
+
+void drawTelemetryCanvas(lv_obj_t* canvas, uint32_t w, uint32_t h, uint32_t bgArgb, bool darkMode) {
+    lv_canvas_fill_bg(canvas, argbToLvColor(bgArgb), alphaToLvOpa(bgArgb));
+
+    lv_layer_t layer;
+    lv_canvas_init_layer(canvas, &layer);
+
+    // Subtle background grid lines
+    lv_draw_line_dsc_t gridDsc;
+    lv_draw_line_dsc_init(&gridDsc);
+    gridDsc.color = lv_color_hex(darkMode ? 0x1E293B : 0xCBD5E1);
+    gridDsc.width = 1;
+    gridDsc.opa = LV_OPA_80;
+    for (uint32_t gy = h / 4; gy < h; gy += std::max<uint32_t>(12u, h / 4)) {
+        gridDsc.p1.x = 0;
+        gridDsc.p1.y = static_cast<lv_value_precise_t>(gy);
+        gridDsc.p2.x = static_cast<lv_value_precise_t>(w);
+        gridDsc.p2.y = static_cast<lv_value_precise_t>(gy);
+        lv_draw_line(&layer, &gridDsc);
+    }
+    for (uint32_t gx = w / 6; gx < w; gx += std::max<uint32_t>(24u, w / 6)) {
+        gridDsc.p1.x = static_cast<lv_value_precise_t>(gx);
+        gridDsc.p1.y = 0;
+        gridDsc.p2.x = static_cast<lv_value_precise_t>(gx);
+        gridDsc.p2.y = static_cast<lv_value_precise_t>(h);
+        lv_draw_line(&layer, &gridDsc);
+    }
+
+    // Crisp multi-segment telemetry sine waveform
+    lv_draw_line_dsc_t waveDsc;
+    lv_draw_line_dsc_init(&waveDsc);
+    waveDsc.color = lv_color_hex(darkMode ? 0x38BDF8 : 0x0284C7);
+    waveDsc.width = 3;
+    waveDsc.round_start = 1;
+    waveDsc.round_end = 1;
+
+    constexpr int kSteps = 24;
+    auto waveY = [&](int idx) -> float {
+        const float t = static_cast<float>(idx) / static_cast<float>(kSteps);
+        const float norm = 0.5f + 0.34f * std::sin(t * 6.28318f * 1.5f) + 0.10f * std::cos(t * 6.28318f * 3.0f);
+        return std::clamp(norm * static_cast<float>(h - 10) + 5.0f, 4.0f, static_cast<float>(h - 4));
+    };
+
+    for (int i = 0; i < kSteps; ++i) {
+        const float x0 = static_cast<float>(i) * static_cast<float>(w - 12) / static_cast<float>(kSteps) + 6.0f;
+        const float x1 = static_cast<float>(i + 1) * static_cast<float>(w - 12) / static_cast<float>(kSteps) + 6.0f;
+        waveDsc.p1.x = x0;
+        waveDsc.p1.y = waveY(i);
+        waveDsc.p2.x = x1;
+        waveDsc.p2.y = waveY(i + 1);
+        lv_draw_line(&layer, &waveDsc);
+    }
+
+    // Accent sample dots along the waveform
+    lv_draw_rect_dsc_t dotDsc;
+    lv_draw_rect_dsc_init(&dotDsc);
+    dotDsc.bg_color = lv_color_hex(0x22C55E);
+    dotDsc.bg_opa = LV_OPA_COVER;
+    dotDsc.radius = LV_RADIUS_CIRCLE;
+    for (int i = 0; i <= kSteps; i += 4) {
+        const int32_t cx = static_cast<int32_t>(
+            std::lround(static_cast<float>(i) * static_cast<float>(w - 12) / static_cast<float>(kSteps) + 6.0f));
+        const int32_t cy = static_cast<int32_t>(std::lround(waveY(i)));
+        lv_area_t dotArea{cx - 3, cy - 3, cx + 3, cy + 3};
+        lv_draw_rect(&layer, &dotDsc, &dotArea);
+    }
+
+    // Crisp outer border
+    lv_draw_rect_dsc_t borderDsc;
+    lv_draw_rect_dsc_init(&borderDsc);
+    borderDsc.bg_opa = LV_OPA_TRANSP;
+    borderDsc.border_color = lv_color_hex(darkMode ? 0x38BDF8 : 0x0284C7);
+    borderDsc.border_width = 1;
+    borderDsc.radius = 8;
+    lv_area_t fullArea{0, 0, static_cast<int32_t>(w) - 1, static_cast<int32_t>(h) - 1};
+    lv_draw_rect(&layer, &borderDsc, &fullArea);
+
+    lv_canvas_finish_layer(canvas, &layer);
+}
+
+std::string collectSubtreeText(const bridge::SubtreeNode& node) {
+    if (node.kind == bridge::NodeKind::Text) {
+        return node.textValue;
+    }
+    if (const auto t = node.attribute("text"); t.has_value()) {
+        return std::string(*t);
+    }
+    if (const auto title = node.attribute("title"); title.has_value()
+        && (node.tagName == "Button" || node.tagName == "Link" || node.tagName == "NavigationLink" || node.tagName == "Badge")) {
+        return std::string(*title);
+    }
+    std::string out;
+    for (const auto& c : node.children) {
+        if (c.kind == bridge::NodeKind::Text) {
+            out += c.textValue;
+        } else if (c.kind == bridge::NodeKind::Element) {
+            out += collectSubtreeText(c);
+        }
+    }
+    return out;
 }
 
 } // namespace
@@ -181,6 +279,9 @@ LvglReconciler::LvglReconciler(
     , m_diagnostics(diagnostics) {}
 
 LvglReconciler::~LvglReconciler() {
+    if (m_aliveToken) {
+        *m_aliveToken = false;
+    }
     unmount();
 }
 
@@ -202,10 +303,213 @@ void LvglReconciler::setCallbacks(ReconcilerCallbacks callbacks) {
     m_callbacks = std::move(callbacks);
 }
 
+void LvglReconciler::setReducedMotion(bool reduced) {
+    m_reducedMotion = reduced;
+    if (!lv_is_initialized()) {
+        return;
+    }
+    for (const auto& [nid, obj] : m_widgets) {
+        if (obj == nullptr) continue;
+        const auto bit = m_bindings.find(nid);
+        NodeBinding* b = (bit != m_bindings.end()) ? bit->second : nullptr;
+        if (b != nullptr && (b->tagName == "Spinner" || b->animateEnabled)) {
+            syncSpinnerAndMotionState(obj, nullptr, b);
+        }
+    }
+}
+
+void LvglReconciler::setDarkMode(bool darkMode) {
+    m_darkMode = darkMode;
+}
+
+void LvglReconciler::syncSpinnerAndMotionState(lv_obj_t* obj, const FyreNode* node, NodeBinding* binding) {
+    if (obj == nullptr || !lv_is_initialized()) {
+        return;
+    }
+    const std::string_view tag = (node != nullptr)
+        ? std::string_view(node->tagName)
+        : (binding != nullptr ? std::string_view(binding->tagName) : std::string_view{});
+
+    if (tag == "Spinner") {
+        uint32_t dur = (binding != nullptr) ? binding->spinnerDurationMs : 1000u;
+        uint32_t sweep = (binding != nullptr) ? binding->spinnerArcLength : 200u;
+        if (node != nullptr) {
+            if (const auto t = node->attribute("animTime"); t.has_value()) {
+                dur = static_cast<uint32_t>(SafeAttributes::parseInt(t, 1000, 100, 10000, &m_diagnostics));
+            }
+            if (const auto a = node->attribute("arcLength"); a.has_value()) {
+                sweep = static_cast<uint32_t>(SafeAttributes::parseInt(a, 200, 15, 340, &m_diagnostics));
+            }
+            if (binding != nullptr) {
+                binding->spinnerDurationMs = dur;
+                binding->spinnerArcLength = sweep;
+            }
+        }
+        if (m_reducedMotion) {
+            lv_anim_delete(obj, nullptr);
+            lv_arc_set_angles(obj, 0, 120);
+        } else {
+            lv_spinner_set_anim_params(obj, dur, sweep);
+        }
+        return;
+    }
+
+    const bool animate = (binding != nullptr && binding->animateEnabled);
+    if (tag == "Arc" && animate) {
+        lv_anim_delete(obj, arcPulseAnimExecCb);
+        if (!m_reducedMotion) {
+            const int32_t minV = lv_arc_get_min_value(obj);
+            const int32_t maxV = lv_arc_get_max_value(obj);
+            const int32_t lo = minV + (maxV - minV) / 5;
+            const int32_t hi = minV + ((maxV - minV) * 9) / 10;
+            lv_anim_t a;
+            lv_anim_init(&a);
+            lv_anim_set_var(&a, obj);
+            lv_anim_set_exec_cb(&a, arcPulseAnimExecCb);
+            lv_anim_set_values(&a, lo, hi);
+            lv_anim_set_duration(&a, 1400);
+            lv_anim_set_reverse_duration(&a, 1400);
+            lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
+            lv_anim_set_path_cb(&a, lv_anim_path_ease_in_out);
+            lv_anim_start(&a);
+        }
+    } else if (tag == "RoundedRectangle" && animate) {
+        lv_anim_delete(obj, rectTranslateAnimExecCb);
+        if (m_reducedMotion) {
+            lv_obj_set_style_translate_x(obj, 0, LV_PART_MAIN);
+        } else {
+            lv_anim_t a;
+            lv_anim_init(&a);
+            lv_anim_set_var(&a, obj);
+            lv_anim_set_exec_cb(&a, rectTranslateAnimExecCb);
+            lv_anim_set_values(&a, 0, 48);
+            lv_anim_set_duration(&a, 1100);
+            lv_anim_set_reverse_duration(&a, 1100);
+            lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
+            lv_anim_set_path_cb(&a, lv_anim_path_ease_in_out);
+            lv_anim_start(&a);
+        }
+    }
+}
+
+void LvglReconciler::applyWidgetThemeDefaults(std::string_view tag, lv_obj_t* obj, bool dark) {
+    if (obj == nullptr) return;
+    if (tag == "Card") {
+        lv_obj_set_style_bg_color(obj, lv_color_hex(dark ? 0x161F30 : 0xFFFFFF), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_border_width(obj, 1, LV_PART_MAIN);
+        lv_obj_set_style_border_color(obj, lv_color_hex(dark ? 0x283548 : 0xCBD5E1), LV_PART_MAIN);
+        lv_obj_set_style_radius(obj, 12, LV_PART_MAIN);
+        lv_obj_set_style_pad_all(obj, 14, LV_PART_MAIN);
+    } else if (tag == "GroupBox") {
+        lv_obj_set_style_bg_color(obj, lv_color_hex(dark ? 0x111827 : 0xF8FAFC), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_border_width(obj, 1, LV_PART_MAIN);
+        lv_obj_set_style_border_color(obj, lv_color_hex(dark ? 0x334155 : 0xCBD5E1), LV_PART_MAIN);
+        lv_obj_set_style_radius(obj, 10, LV_PART_MAIN);
+        lv_obj_set_style_pad_all(obj, 12, LV_PART_MAIN);
+    } else if (tag == "ListItem") {
+        lv_obj_set_style_bg_color(obj, lv_color_hex(dark ? 0x1E293B : 0xF1F5F9), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_border_width(obj, 1, LV_PART_MAIN);
+        lv_obj_set_style_border_color(obj, lv_color_hex(dark ? 0x283548 : 0xCBD5E1), LV_PART_MAIN);
+        lv_obj_set_style_radius(obj, 8, LV_PART_MAIN);
+        lv_obj_set_style_pad_all(obj, 10, LV_PART_MAIN);
+    } else if (tag == "Divider") {
+        lv_obj_set_style_bg_color(obj, lv_color_hex(dark ? 0x334155 : 0xCBD5E1), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, LV_PART_MAIN);
+    } else if (tag == "Label" || tag == "Text") {
+        lv_obj_set_style_text_font(obj, &lv_font_montserrat_16, LV_PART_MAIN);
+        lv_obj_set_style_text_color(obj, lv_color_hex(dark ? 0xE2E8F0 : 0x1E293B), LV_PART_MAIN);
+    } else if (tag == "Heading") {
+        lv_obj_set_style_text_color(obj, lv_color_hex(dark ? 0xF8FAFC : 0x0F172A), LV_PART_MAIN);
+        lv_obj_set_style_text_font(obj, &lv_font_montserrat_22, LV_PART_MAIN);
+    } else if (tag == "Title") {
+        lv_obj_set_style_text_color(obj, lv_color_hex(dark ? 0xF8FAFC : 0x0F172A), LV_PART_MAIN);
+        lv_obj_set_style_text_font(obj, &lv_font_montserrat_28, LV_PART_MAIN);
+    } else if (tag == "Checkbox") {
+        lv_obj_set_style_text_font(obj, &lv_font_montserrat_16, LV_PART_MAIN);
+        lv_obj_set_style_text_color(obj, lv_color_hex(dark ? 0xE2E8F0 : 0x1E293B), LV_PART_MAIN);
+    } else if (tag == "Button") {
+        lv_obj_set_style_bg_color(obj, lv_color_hex(0x2563EB), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_border_width(obj, 0, LV_PART_MAIN);
+        lv_obj_set_style_radius(obj, 8, LV_PART_MAIN);
+        lv_obj_set_style_pad_hor(obj, 14, LV_PART_MAIN);
+        lv_obj_set_style_pad_ver(obj, 8, LV_PART_MAIN);
+        lv_obj_set_style_shadow_width(obj, 0, LV_PART_MAIN);
+    } else if (tag == "Badge") {
+        lv_obj_set_style_bg_color(obj, lv_color_hex(0x0EA5E9), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_radius(obj, 999, LV_PART_MAIN);
+        lv_obj_set_style_border_width(obj, 0, LV_PART_MAIN);
+        lv_obj_set_style_pad_hor(obj, 10, LV_PART_MAIN);
+        lv_obj_set_style_pad_ver(obj, 4, LV_PART_MAIN);
+    } else if (tag == "Modal") {
+        lv_obj_set_style_bg_color(obj, lv_color_hex(dark ? 0x0F172A : 0xFFFFFF), LV_PART_MAIN);
+        lv_obj_set_style_border_color(obj, lv_color_hex(dark ? 0x38BDF8 : 0x0284C7), LV_PART_MAIN);
+    } else if (tag == "Dialog") {
+        lv_obj_set_style_bg_color(obj, lv_color_hex(dark ? 0x1E293B : 0xFFFFFF), LV_PART_MAIN);
+        lv_obj_set_style_border_color(obj, lv_color_hex(dark ? 0x475569 : 0x94A3B8), LV_PART_MAIN);
+    } else if (tag == "Rectangle") {
+        lv_obj_set_style_bg_color(obj, lv_color_hex(0x38BDF8), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_border_width(obj, 0, LV_PART_MAIN);
+    } else if (tag == "RoundedRectangle") {
+        lv_obj_set_style_bg_color(obj, lv_color_hex(0x6366F1), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_border_width(obj, 0, LV_PART_MAIN);
+    } else if (tag == "Circle") {
+        lv_obj_set_style_bg_color(obj, lv_color_hex(0x22C55E), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_border_width(obj, 0, LV_PART_MAIN);
+    } else if (tag == "Capsule") {
+        lv_obj_set_style_bg_color(obj, lv_color_hex(0xF97316), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_border_width(obj, 0, LV_PART_MAIN);
+    }
+}
+
 void LvglReconciler::clearMountedTree() {
     m_clearing = true;
+    const bool prevFocus = m_suppressFocusCallbacks;
+    const bool prevCtrl = m_suppressControlCallbacks;
+    m_suppressFocusCallbacks = true;
+    m_suppressControlCallbacks = true;
+
     if (m_container != nullptr && lv_is_initialized()) {
-        lv_obj_clean(m_container);
+        // Delete only direct children owned by this reconciler, re-scanning after each delete
+        // because LVGL widgets like `lv_dropdown` attach auxiliary popups (`lv_dropdown-list`)
+        // to the active screen and destroy them automatically when their owner is deleted.
+        while (true) {
+            lv_obj_t* victim = nullptr;
+            const uint32_t cnt = lv_obj_get_child_count(m_container);
+            for (uint32_t i = 0; i < cnt; ++i) {
+                lv_obj_t* ch = lv_obj_get_child(m_container, static_cast<int32_t>(i));
+                if (ch == nullptr || lv_obj_is_floating(ch)) {
+                    continue;
+                }
+                void* ud = lv_obj_get_user_data(ch);
+                bool owned = false;
+                if (ud != nullptr) {
+                    for (const auto& [nid, b] : m_bindings) {
+                        (void)nid;
+                        if (b == ud) {
+                            owned = true;
+                            break;
+                        }
+                    }
+                }
+                if (owned) {
+                    victim = ch;
+                    break;
+                }
+            }
+            if (victim == nullptr) {
+                break;
+            }
+            lv_obj_delete(victim);
+        }
     }
     for (auto& [nid, binding] : m_bindings) {
         (void)nid;
@@ -216,6 +520,11 @@ void LvglReconciler::clearMountedTree() {
     m_ariaMap.clear();
     m_imageResources.clear();
     m_linePoints.clear();
+    m_canvasResources.clear();
+    m_gridResources.clear();
+
+    m_suppressFocusCallbacks = prevFocus;
+    m_suppressControlCallbacks = prevCtrl;
     m_clearing = false;
 }
 
@@ -223,12 +532,14 @@ void LvglReconciler::onObjectDeleted(bridge::NodeId nodeId, NodeBinding* binding
     if (m_clearing) {
         return;
     }
-    m_widgets.erase(nodeId);
-    m_ariaMap.erase(nodeId);
-    m_imageResources.erase(nodeId);
-    m_linePoints.erase(nodeId);
     const auto it = m_bindings.find(nodeId);
     if (it != m_bindings.end() && it->second == binding) {
+        m_widgets.erase(nodeId);
+        m_ariaMap.erase(nodeId);
+        m_imageResources.erase(nodeId);
+        m_linePoints.erase(nodeId);
+        m_canvasResources.erase(nodeId);
+        m_gridResources.erase(nodeId);
         m_bindings.erase(it);
     }
     delete binding;
@@ -266,8 +577,11 @@ lv_obj_t* LvglReconciler::createWidgetForNode(
     lv_obj_t* parentObj,
     bool& outTransparentWrapper) {
     outTransparentWrapper = false;
+    lv_obj_t* obj = nullptr;
+
     if (node.kind == bridge::NodeKind::Document || node.kind == bridge::NodeKind::DocumentFragment) {
-        lv_obj_t* obj = lv_obj_create(parentObj);
+        outTransparentWrapper = true;
+        obj = lv_obj_create(parentObj);
         lv_obj_set_layout(obj, LV_LAYOUT_FLEX);
         lv_obj_set_flex_flow(obj, LV_FLEX_FLOW_COLUMN);
         lv_obj_set_size(obj, lv_pct(100), LV_SIZE_CONTENT);
@@ -276,81 +590,75 @@ lv_obj_t* LvglReconciler::createWidgetForNode(
         lv_obj_set_style_pad_all(obj, 0, LV_PART_MAIN);
         lv_obj_set_style_pad_row(obj, 8, LV_PART_MAIN);
         lv_obj_set_scrollable(obj, false);
-        return obj;
-    }
-
-    if (node.kind == bridge::NodeKind::Text) {
+    } else if (node.kind == bridge::NodeKind::Text) {
         return nullptr; // Text nodes are folded into their parent Label/Button/Text widget
-    }
-
-    if (node.kind != bridge::NodeKind::Element) {
+    } else if (node.kind != bridge::NodeKind::Element) {
         return nullptr;
-    }
-
-    // VML Core envelope tags (`SPEC.md` §3.2):
-    // Metadata tags inside `<head>` are non-visual; `<vml>` and `<body>` are transparent root containers.
-    if (node.tagName == "head" || node.tagName == "title" || node.tagName == "link"
-        || node.tagName == "style" || node.tagName == "meta" || node.tagName == "script") {
+    } else if (node.tagName == "head" || node.tagName == "title" || node.tagName == "link"
+               || node.tagName == "style" || node.tagName == "meta" || node.tagName == "script") {
         return nullptr;
-    }
-    if (node.tagName == "vml" || node.tagName == "body") {
+    } else if (node.tagName == "vml" || node.tagName == "body") {
         outTransparentWrapper = true;
-        lv_obj_t* envBox = lv_obj_create(parentObj);
-        lv_obj_set_layout(envBox, LV_LAYOUT_FLEX);
-        lv_obj_set_flex_flow(envBox, LV_FLEX_FLOW_COLUMN);
-        lv_obj_set_size(envBox, lv_pct(100), LV_SIZE_CONTENT);
-        lv_obj_set_style_bg_opa(envBox, LV_OPA_TRANSP, LV_PART_MAIN);
-        lv_obj_set_style_border_width(envBox, 0, LV_PART_MAIN);
-        lv_obj_set_style_pad_all(envBox, 0, LV_PART_MAIN);
-        lv_obj_set_style_pad_row(envBox, 0, LV_PART_MAIN);
-        lv_obj_set_scrollable(envBox, false);
-        return envBox;
-    }
-
-    // Direct children with template="..." are slot definitions rendered only when referenced.
-    if (node.attribute("template").has_value()) {
-        return nullptr;
-    }
-
-    const std::string summary = "<" + node.tagName + "#" + std::to_string(node.id) + ">";
-    const ViewBuilderFn* builder = m_registry.lookupView(node.tagName);
-    if (builder == nullptr) {
-        if (const auto suggestion = m_registry.suggestTagName(node.tagName); suggestion.has_value()) {
-            m_diagnostics.emit(
-                DiagnosticSeverity::Warning,
-                DiagnosticCategory::Tag,
-                DiagCode::kTagCaseMismatch,
-                "Unknown tag <" + node.tagName + "> (case mismatch)",
-                summary,
-                "Did you mean <" + *suggestion + ">?");
-        } else {
-            m_diagnostics.emit(
-                DiagnosticSeverity::Warning,
-                DiagnosticCategory::Tag,
-                DiagCode::kTagUnknown,
-                "Unregistered VML tag <" + node.tagName + ">; rendering children transparently",
-                summary);
-        }
-        // Transparent neutral group container (do NOT apply parent modifiers to unrelated children)
-        outTransparentWrapper = true;
-        lv_obj_t* group = lv_obj_create(parentObj);
-        lv_obj_set_layout(group, LV_LAYOUT_FLEX);
-        lv_obj_set_flex_flow(group, LV_FLEX_FLOW_COLUMN);
-        lv_obj_set_size(group, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
-        lv_obj_set_style_bg_opa(group, LV_OPA_TRANSP, LV_PART_MAIN);
-        lv_obj_set_style_border_width(group, 0, LV_PART_MAIN);
-        lv_obj_set_style_pad_all(group, 0, LV_PART_MAIN);
-        lv_obj_set_scrollable(group, false);
-        return group;
-    }
-
-    ViewBuildContext ctx{&node, parentObj, &m_diagnostics, m_isFrozenSnapshot};
-    lv_obj_t* obj = (*builder)(ctx);
-    if (obj == nullptr) {
         obj = lv_obj_create(parentObj);
+        lv_obj_set_layout(obj, LV_LAYOUT_FLEX);
+        lv_obj_set_flex_flow(obj, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_size(obj, lv_pct(100), LV_SIZE_CONTENT);
+        lv_obj_set_style_bg_opa(obj, LV_OPA_TRANSP, LV_PART_MAIN);
+        lv_obj_set_style_border_width(obj, 0, LV_PART_MAIN);
+        lv_obj_set_style_pad_all(obj, 0, LV_PART_MAIN);
+        lv_obj_set_style_pad_row(obj, 0, LV_PART_MAIN);
+        lv_obj_set_scrollable(obj, false);
+    } else if (node.attribute("template").has_value()) {
+        return nullptr;
+    } else {
+        const std::string summary = "<" + node.tagName + "#" + std::to_string(node.id) + ">";
+        const ViewBuilderFn* builder = m_registry.lookupView(node.tagName);
+        if (builder == nullptr) {
+            if (const auto suggestion = m_registry.suggestTagName(node.tagName); suggestion.has_value()) {
+                m_diagnostics.emit(
+                    DiagnosticSeverity::Warning,
+                    DiagnosticCategory::Tag,
+                    DiagCode::kTagCaseMismatch,
+                    "Unknown tag <" + node.tagName + "> (case mismatch)",
+                    summary,
+                    "Did you mean <" + *suggestion + ">?");
+            } else {
+                m_diagnostics.emit(
+                    DiagnosticSeverity::Warning,
+                    DiagnosticCategory::Tag,
+                    DiagCode::kTagUnknown,
+                    "Unregistered VML tag <" + node.tagName + ">; rendering children transparently",
+                    summary);
+            }
+            outTransparentWrapper = true;
+            obj = lv_obj_create(parentObj);
+            lv_obj_set_layout(obj, LV_LAYOUT_FLEX);
+            lv_obj_set_flex_flow(obj, LV_FLEX_FLOW_COLUMN);
+            lv_obj_set_size(obj, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+            lv_obj_set_style_bg_opa(obj, LV_OPA_TRANSP, LV_PART_MAIN);
+            lv_obj_set_style_border_width(obj, 0, LV_PART_MAIN);
+            lv_obj_set_style_pad_all(obj, 0, LV_PART_MAIN);
+            lv_obj_set_scrollable(obj, false);
+        } else {
+            ViewBuildContext ctx{&node, parentObj, &m_diagnostics, m_isFrozenSnapshot, m_darkMode};
+            obj = (*builder)(ctx);
+            if (obj == nullptr) {
+                obj = lv_obj_create(parentObj);
+            }
+        }
     }
 
-    auto* binding = new NodeBinding{this, node.id, node.tagName, true};
+    // If a stale binding existed for this NodeId (e.g. from slot rebuild), clean it safely.
+    if (const auto prevIt = m_widgets.find(node.id); prevIt != m_widgets.end() && prevIt->second != nullptr) {
+        lv_obj_t* oldObj = prevIt->second;
+        m_widgets.erase(prevIt);
+        lv_obj_delete(oldObj);
+    }
+
+    auto* binding = new NodeBinding{};
+    binding->reconciler = this;
+    binding->nodeId = node.id;
+    binding->tagName = node.tagName.empty() ? "Document" : node.tagName;
     lv_obj_set_user_data(obj, binding);
     m_widgets[node.id] = obj;
     m_bindings[node.id] = binding;
@@ -366,6 +674,71 @@ lv_obj_t* LvglReconciler::createWidgetForNode(
         },
         LV_EVENT_DELETE,
         binding);
+
+    if (outTransparentWrapper) {
+        return obj;
+    }
+
+    // Spinbox composite wrapper: child(0)='-', child(1)=lv_spinbox, child(2)='+'
+    if (node.tagName == "Spinbox" && lv_obj_get_child_count(obj) >= 3) {
+        lv_obj_t* decBtn = lv_obj_get_child(obj, 0);
+        lv_obj_t* sb = lv_obj_get_child(obj, 1);
+        lv_obj_t* incBtn = lv_obj_get_child(obj, 2);
+        binding->innerControl = sb;
+
+        if (m_focusGroup != nullptr && sb != nullptr) {
+            lv_group_add_obj(m_focusGroup, sb);
+        }
+        if (decBtn != nullptr && sb != nullptr) {
+            lv_obj_add_event_cb(
+                decBtn,
+                [](lv_event_t* e) {
+                    auto* b = static_cast<NodeBinding*>(lv_event_get_user_data(e));
+                    if (b == nullptr || b->innerControl == nullptr) return;
+                    lv_spinbox_decrement(b->innerControl);
+                },
+                LV_EVENT_CLICKED,
+                binding);
+        }
+        if (incBtn != nullptr && sb != nullptr) {
+            lv_obj_add_event_cb(
+                incBtn,
+                [](lv_event_t* e) {
+                    auto* b = static_cast<NodeBinding*>(lv_event_get_user_data(e));
+                    if (b == nullptr || b->innerControl == nullptr) return;
+                    lv_spinbox_increment(b->innerControl);
+                },
+                LV_EVENT_CLICKED,
+                binding);
+        }
+        if (sb != nullptr) {
+            lv_obj_add_event_cb(
+                sb,
+                [](lv_event_t* e) {
+                    auto* b = static_cast<NodeBinding*>(lv_event_get_user_data(e));
+                    if (b == nullptr || b->reconciler == nullptr || b->reconciler->m_suppressControlCallbacks) return;
+                    lv_obj_t* target = lv_event_get_target_obj(e);
+                    const double val = static_cast<double>(lv_spinbox_get_value(target));
+                    b->reconciler->dispatchOrSuppressInput(
+                        bridge::InputEvent::editControl(b->nodeId, bridge::ControlState::numeric(val)),
+                        b->nodeId,
+                        b->tagName);
+                },
+                LV_EVENT_VALUE_CHANGED,
+                binding);
+            lv_obj_add_event_cb(
+                sb,
+                [](lv_event_t* e) {
+                    auto* b = static_cast<NodeBinding*>(lv_event_get_user_data(e));
+                    if (b == nullptr || b->reconciler == nullptr || b->reconciler->m_suppressFocusCallbacks) return;
+                    b->reconciler->dispatchOrSuppressInput(
+                        bridge::InputEvent::focus(b->nodeId), b->nodeId, b->tagName);
+                },
+                LV_EVENT_FOCUSED,
+                binding);
+        }
+        return obj;
+    }
 
     // Focus group wiring (`SPEC.md` §10.4)
     if (m_focusGroup != nullptr && isFocusableControl(node.tagName)) {
@@ -401,19 +774,19 @@ lv_obj_t* LvglReconciler::createWidgetForNode(
             },
             LV_EVENT_VALUE_CHANGED,
             binding);
-    } else if (node.tagName == "Slider" || node.tagName == "Arc" || node.tagName == "Spinbox") {
+    } else if (node.tagName == "Slider" || node.tagName == "Arc") {
         lv_obj_add_event_cb(
             obj,
             [](lv_event_t* e) {
                 auto* b = static_cast<NodeBinding*>(lv_event_get_user_data(e));
                 if (b == nullptr || b->reconciler == nullptr || b->reconciler->m_suppressControlCallbacks) return;
                 lv_obj_t* target = lv_event_get_target_obj(e);
-                double val = 0.0;
-                if (b->tagName == "Slider") val = static_cast<double>(lv_slider_get_value(target));
-                else if (b->tagName == "Arc") val = static_cast<double>(lv_arc_get_value(target));
-                else val = static_cast<double>(lv_spinbox_get_value(target));
+                const double raw = (b->tagName == "Slider")
+                    ? static_cast<double>(lv_slider_get_value(target))
+                    : static_cast<double>(lv_arc_get_value(target));
+                const double scale = (b->valueScale > 0.0) ? b->valueScale : 1.0;
                 b->reconciler->dispatchOrSuppressInput(
-                    bridge::InputEvent::editControl(b->nodeId, bridge::ControlState::numeric(val)),
+                    bridge::InputEvent::editControl(b->nodeId, bridge::ControlState::numeric(raw / scale)),
                     b->nodeId,
                     b->tagName);
             },
@@ -456,6 +829,59 @@ lv_obj_t* LvglReconciler::createWidgetForNode(
             },
             LV_EVENT_VALUE_CHANGED,
             binding);
+    } else if (node.tagName == "Calendar") {
+        lv_obj_add_event_cb(
+            obj,
+            [](lv_event_t* e) {
+                auto* b = static_cast<NodeBinding*>(lv_event_get_user_data(e));
+                if (b == nullptr || b->reconciler == nullptr || b->reconciler->m_suppressControlCallbacks) return;
+                lv_obj_t* cal = lv_event_get_current_target_obj(e);
+                lv_calendar_date_t d{};
+                if (lv_calendar_get_pressed_date(cal, &d) == LV_RESULT_OK) {
+                    b->highlightedDate = d;
+                    b->hasHighlightedDate = true;
+                    lv_calendar_set_highlighted_dates(cal, &b->highlightedDate, 1);
+                    char iso[32];
+                    std::snprintf(
+                        iso,
+                        sizeof(iso),
+                        "%04u-%02u-%02u",
+                        static_cast<unsigned>(d.year),
+                        static_cast<unsigned>(d.month),
+                        static_cast<unsigned>(d.day));
+                    b->reconciler->dispatchOrSuppressInput(
+                        bridge::InputEvent::editControl(b->nodeId, bridge::ControlState::date(iso)),
+                        b->nodeId,
+                        b->tagName);
+                }
+            },
+            LV_EVENT_VALUE_CHANGED,
+            binding);
+    } else if (node.tagName == "TabView") {
+        lv_obj_add_event_cb(
+            obj,
+            [](lv_event_t* e) {
+                auto* b = static_cast<NodeBinding*>(lv_event_get_user_data(e));
+                if (b == nullptr || b->reconciler == nullptr || b->reconciler->m_suppressControlCallbacks) return;
+                lv_obj_t* tv = lv_event_get_current_target_obj(e);
+                const uint32_t idx = lv_tabview_get_tab_active(tv);
+                std::string label = std::to_string(idx);
+                if (lv_obj_t* tabBar = lv_tabview_get_tab_bar(tv)) {
+                    if (lv_obj_t* btn = lv_obj_get_child(tabBar, static_cast<int32_t>(idx))) {
+                        if (lv_obj_t* lbl = lv_obj_get_child_by_type(btn, 0, &lv_label_class)) {
+                            if (const char* t = lv_label_get_text(lbl); t != nullptr && t[0] != '\0') {
+                                label = t;
+                            }
+                        }
+                    }
+                }
+                b->reconciler->dispatchOrSuppressInput(
+                    bridge::InputEvent::editControl(b->nodeId, bridge::ControlState::selection({label})),
+                    b->nodeId,
+                    b->tagName);
+            },
+            LV_EVENT_VALUE_CHANGED,
+            binding);
     }
 
     if (isFocusableControl(node.tagName)) {
@@ -464,6 +890,16 @@ lv_obj_t* LvglReconciler::createWidgetForNode(
             [](lv_event_t* e) {
                 auto* b = static_cast<NodeBinding*>(lv_event_get_user_data(e));
                 if (b == nullptr || b->reconciler == nullptr || b->reconciler->m_suppressFocusCallbacks) return;
+                lv_obj_t* target = lv_event_get_target_obj(e);
+                if (b->tagName == "TextField" || b->tagName == "TextArea") {
+                    for (const auto& [nid, kbObj] : b->reconciler->m_widgets) {
+                        const auto kbBindIt = b->reconciler->m_bindings.find(nid);
+                        if (kbObj != nullptr && kbBindIt != b->reconciler->m_bindings.end()
+                            && kbBindIt->second->tagName == "Keyboard") {
+                            lv_keyboard_set_textarea(kbObj, target);
+                        }
+                    }
+                }
                 b->reconciler->dispatchOrSuppressInput(
                     bridge::InputEvent::focus(b->nodeId), b->nodeId, b->tagName);
             },
@@ -474,12 +910,77 @@ lv_obj_t* LvglReconciler::createWidgetForNode(
     return obj;
 }
 
+void LvglReconciler::syncGridChildrenLayout(const FyreNode& parentNode, lv_obj_t* gridObj) {
+    if (gridObj == nullptr) return;
+    const auto gIt = m_gridResources.find(parentNode.id);
+    if (gIt == m_gridResources.end() || !gIt->second || gIt->second->columns <= 0) {
+        return;
+    }
+    const int32_t cols = gIt->second->columns;
+    const uint32_t childCnt = lv_obj_get_child_count(gridObj);
+    const int32_t rows = std::max<int32_t>(1, static_cast<int32_t>((childCnt + static_cast<uint32_t>(cols) - 1u) / static_cast<uint32_t>(cols)));
+
+    if (static_cast<int32_t>(gIt->second->rowDsc.size()) != rows + 1) {
+        gIt->second->rowDsc.assign(static_cast<size_t>(rows), LV_GRID_CONTENT);
+        gIt->second->rowDsc.push_back(LV_GRID_TEMPLATE_LAST);
+        lv_obj_set_grid_dsc_array(gridObj, gIt->second->colDsc.data(), gIt->second->rowDsc.data());
+    }
+
+    for (uint32_t i = 0; i < childCnt; ++i) {
+        lv_obj_t* ch = lv_obj_get_child(gridObj, static_cast<int32_t>(i));
+        if (ch == nullptr) continue;
+        const int32_t col = static_cast<int32_t>(i) % cols;
+        const int32_t row = static_cast<int32_t>(i) / cols;
+        lv_obj_set_grid_cell(ch, LV_GRID_ALIGN_STRETCH, col, 1, LV_GRID_ALIGN_START, row, 1);
+    }
+}
+
+void LvglReconciler::syncKeyboardBindings(const FyreNodeStore* store) {
+    if (store == nullptr) return;
+    for (const auto& [nid, kbObj] : m_widgets) {
+        if (kbObj == nullptr) continue;
+        const auto bit = m_bindings.find(nid);
+        if (bit == m_bindings.end() || bit->second->tagName != "Keyboard") continue;
+        const FyreNode* kbNode = store->findNode(nid);
+        if (kbNode == nullptr) continue;
+
+        const auto targetId = kbNode->attribute("targetId");
+        lv_obj_t* matchedTa = nullptr;
+        for (const auto& [otherId, otherObj] : m_widgets) {
+            if (otherObj == nullptr) continue;
+            const FyreNode* otherNode = store->findNode(otherId);
+            if (otherNode == nullptr) continue;
+            if (otherNode->tagName != "TextField" && otherNode->tagName != "TextArea") continue;
+            if (targetId.has_value() && !targetId->empty()) {
+                if (otherNode->attribute("id") == *targetId) {
+                    matchedTa = otherObj;
+                    break;
+                }
+            } else if (matchedTa == nullptr) {
+                matchedTa = otherObj;
+            }
+        }
+        if (matchedTa != nullptr) {
+            lv_keyboard_set_textarea(kbObj, matchedTa);
+        }
+    }
+}
+
 void LvglReconciler::syncNodePropsAndStyles(
     const FyreNode& node,
     lv_obj_t* obj,
     const std::function<const FyreNode*(bridge::NodeId)>& lookup) {
     if (obj == nullptr || node.kind != bridge::NodeKind::Element) {
         return;
+    }
+
+    const auto bindIt = m_bindings.find(node.id);
+    NodeBinding* binding = (bindIt != m_bindings.end()) ? bindIt->second : nullptr;
+
+    // Reset previously applied dynamic local styles & variants so removed modifiers cleanly clear!
+    resetTrackedLocalStyles(node, obj, binding);
+    if (binding != nullptr) {
+        binding->hasSyncedOnce = true;
     }
 
     const std::string summary = "<" + node.tagName + "#" + std::to_string(node.id) + ">";
@@ -492,8 +993,14 @@ void LvglReconciler::syncNodePropsAndStyles(
 
     if (aria.disabled) {
         lv_obj_add_state(obj, LV_STATE_DISABLED);
+        if (binding != nullptr && binding->innerControl != nullptr) {
+            lv_obj_add_state(binding->innerControl, LV_STATE_DISABLED);
+        }
     } else {
         lv_obj_remove_state(obj, LV_STATE_DISABLED);
+        if (binding != nullptr && binding->innerControl != nullptr) {
+            lv_obj_remove_state(binding->innerControl, LV_STATE_DISABLED);
+        }
     }
 
     if (SafeAttributes::parsePresenceBool(node.attribute("hidden"), "hidden")) {
@@ -502,14 +1009,12 @@ void LvglReconciler::syncNodePropsAndStyles(
         lv_obj_set_hidden(obj, false);
     }
 
-    // Interaction state bitmask sync
+    // Interaction state bitmask sync — NEVER strip LV_STATE_FOCUSED on unrelated updates!
     if ((node.interactionStates & bridge::InteractionBits::kChecked) != 0) {
         lv_obj_add_state(obj, LV_STATE_CHECKED);
     }
     if ((node.interactionStates & bridge::InteractionBits::kFocus) != 0) {
         lv_obj_add_state(obj, LV_STATE_FOCUSED);
-    } else {
-        lv_obj_remove_state(obj, LV_STATE_FOCUSED);
     }
     if ((node.interactionStates & bridge::InteractionBits::kActive) != 0) {
         lv_obj_add_state(obj, LV_STATE_PRESSED);
@@ -523,6 +1028,8 @@ void LvglReconciler::syncNodePropsAndStyles(
             SafeAttributes::parseNonNegativeExtent(spAttr, 8.0, &m_diagnostics, summary)));
         lv_obj_set_style_pad_row(obj, sp, LV_PART_MAIN);
         lv_obj_set_style_pad_column(obj, sp, LV_PART_MAIN);
+        recordLocalStyleProp(binding, LV_STYLE_PAD_ROW, LV_PART_MAIN);
+        recordLocalStyleProp(binding, LV_STYLE_PAD_COLUMN, LV_PART_MAIN);
     }
 
     // Widget-specific property sync
@@ -541,40 +1048,62 @@ void LvglReconciler::syncNodePropsAndStyles(
             lv_obj_set_style_text_font(obj, FyreFontRegistry::builtInFontForSize(px), LV_PART_MAIN);
         }
     } else if (tag == "Button" || tag == "Link" || tag == "NavigationLink" || tag == "Badge") {
-        const std::string text = collectTextFromLookup(node, lookup);
-        if (!text.empty()) {
-            lv_obj_t* lbl = findOrCreateInnerLabel(obj);
-            lv_label_set_text(lbl, text.c_str());
-            if (tag == "Link") {
-                lv_obj_set_style_text_color(lbl, lv_color_hex(0x38BDF8), LV_PART_MAIN);
-                lv_obj_set_style_text_decor(lbl, LV_TEXT_DECOR_UNDERLINE, LV_PART_MAIN);
-            } else if (tag == "Badge") {
-                lv_obj_set_style_text_font(lbl, &lv_font_montserrat_12, LV_PART_MAIN);
-            }
-        }
+        uint32_t labelRgb = 0xFFFFFF;
         if (tag == "Button") {
             const auto variant = node.attribute("variant");
             const auto role = node.attribute("role");
             if (role == "destructive" || variant == "destructive") {
                 lv_obj_set_style_bg_color(obj, lv_color_hex(0xDC2626), LV_PART_MAIN);
+                lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, LV_PART_MAIN);
+                labelRgb = 0xFFFFFF;
             } else if (variant == "outlined" || variant == "bordered") {
                 lv_obj_set_style_bg_opa(obj, LV_OPA_TRANSP, LV_PART_MAIN);
                 lv_obj_set_style_border_width(obj, 1, LV_PART_MAIN);
-                lv_obj_set_style_border_color(obj, lv_color_hex(0x38BDF8), LV_PART_MAIN);
+                lv_obj_set_style_border_color(obj, lv_color_hex(m_darkMode ? 0x38BDF8 : 0x0284C7), LV_PART_MAIN);
+                labelRgb = m_darkMode ? 0xE2E8F0 : 0x0F172A;
             } else if (variant == "plain") {
                 lv_obj_set_style_bg_opa(obj, LV_OPA_TRANSP, LV_PART_MAIN);
+                lv_obj_set_style_border_width(obj, 0, LV_PART_MAIN);
                 lv_obj_set_style_shadow_width(obj, 0, LV_PART_MAIN);
+                labelRgb = m_darkMode ? 0xE2E8F0 : 0x0F172A;
             } else if (variant == "tonal") {
-                lv_obj_set_style_bg_color(obj, lv_color_hex(0x1E3A5F), LV_PART_MAIN);
+                lv_obj_set_style_bg_color(obj, lv_color_hex(m_darkMode ? 0x1E3A5F : 0xDBEAFE), LV_PART_MAIN);
+                lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, LV_PART_MAIN);
+                labelRgb = m_darkMode ? 0xF8FAFC : 0x1E3A8A;
             }
-        }
-        if (tag == "Badge") {
+        } else if (tag == "Link") {
+            labelRgb = m_darkMode ? 0x38BDF8 : 0x0369A1;
+        } else if (tag == "Badge") {
             if (const auto col = node.attribute("color"); col.has_value()) {
                 if (const auto argb = SafeAttributes::parseColorArgb(*col); argb.has_value()) {
                     lv_obj_set_style_bg_color(obj, argbToLvColor(*argb), LV_PART_MAIN);
                 }
             }
+            labelRgb = 0xFFFFFF;
         }
+
+        const bool richChildren = hasNonTemplateElementChildren(node, lookup);
+        if (richChildren) {
+            lv_obj_set_layout(obj, LV_LAYOUT_FLEX);
+            lv_obj_set_flex_flow(obj, LV_FLEX_FLOW_ROW);
+            lv_obj_set_flex_align(obj, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+            lv_obj_set_style_pad_column(obj, 6, LV_PART_MAIN);
+        } else {
+            const std::string text = collectTextFromLookup(node, lookup);
+            if (!text.empty()) {
+                lv_obj_t* lbl = findOrCreateInnerLabel(obj, labelRgb);
+                lv_label_set_text(lbl, text.c_str());
+                if (tag == "Link") {
+                    lv_obj_set_style_text_decor(lbl, LV_TEXT_DECOR_UNDERLINE, LV_PART_MAIN);
+                    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_16, LV_PART_MAIN);
+                } else if (tag == "Badge") {
+                    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_12, LV_PART_MAIN);
+                } else {
+                    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_14, LV_PART_MAIN);
+                }
+            }
+        }
+
         if (tag == "Link" || tag == "NavigationLink") {
             const auto rawHref = node.attribute("href").has_value()
                 ? node.attribute("href")
@@ -582,6 +1111,69 @@ void LvglReconciler::syncNodePropsAndStyles(
             if (rawHref.has_value()) {
                 (void)SafeAttributes::sanitizeUrl(rawHref, false, true, &m_diagnostics, summary);
             }
+        }
+    } else if (tag == "GroupBox") {
+        if (const auto titleAttr = node.attribute("title"); titleAttr.has_value() && !titleAttr->empty()) {
+            lv_obj_t* headerLbl = nullptr;
+            if (lv_obj_get_child_count(obj) > 0) {
+                lv_obj_t* c0 = lv_obj_get_child(obj, 0);
+                if (lv_obj_check_type(c0, &lv_label_class) && lv_obj_get_user_data(c0) == nullptr) {
+                    headerLbl = c0;
+                }
+            }
+            if (headerLbl == nullptr) {
+                headerLbl = lv_label_create(obj);
+                lv_obj_move_to_index(headerLbl, 0);
+            }
+            lv_label_set_text(headerLbl, std::string(*titleAttr).c_str());
+            lv_obj_set_style_text_font(headerLbl, &lv_font_montserrat_16, LV_PART_MAIN);
+            lv_obj_set_style_text_color(headerLbl, lv_color_hex(m_darkMode ? 0x94A3B8 : 0x475569), LV_PART_MAIN);
+        }
+    } else if (tag == "ListItem") {
+        const bool isSelected = SafeAttributes::parsePresenceBool(node.attribute("selected"), "selected");
+        if (isSelected) {
+            lv_obj_set_style_border_color(obj, lv_color_hex(0x38BDF8), LV_PART_MAIN);
+            lv_obj_set_style_border_width(obj, 2, LV_PART_MAIN);
+        }
+        if (!hasNonTemplateElementChildren(node, lookup)) {
+            const auto titleAttr = node.attribute("title");
+            const auto subtitleAttr = node.attribute("subtitle");
+            if (titleAttr.has_value() || subtitleAttr.has_value()) {
+                // Reuse or create unowned inner title & subtitle labels cleanly
+                std::vector<lv_obj_t*> unownedLabels;
+                const uint32_t cnt = lv_obj_get_child_count(obj);
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    lv_obj_t* ch = lv_obj_get_child(obj, static_cast<int32_t>(i));
+                    if (lv_obj_check_type(ch, &lv_label_class) && lv_obj_get_user_data(ch) == nullptr) {
+                        unownedLabels.push_back(ch);
+                    }
+                }
+                if (titleAttr.has_value()) {
+                    lv_obj_t* tLbl = !unownedLabels.empty() ? unownedLabels[0] : lv_label_create(obj);
+                    lv_label_set_text(tLbl, std::string(*titleAttr).c_str());
+                    lv_obj_set_style_text_font(tLbl, &lv_font_montserrat_16, LV_PART_MAIN);
+                    lv_obj_set_style_text_color(tLbl, lv_color_hex(m_darkMode ? 0xF8FAFC : 0x0F172A), LV_PART_MAIN);
+                }
+                if (subtitleAttr.has_value()) {
+                    lv_obj_t* sLbl = (unownedLabels.size() > 1) ? unownedLabels[1] : lv_label_create(obj);
+                    lv_label_set_text(sLbl, std::string(*subtitleAttr).c_str());
+                    lv_obj_set_style_text_font(sLbl, &lv_font_montserrat_12, LV_PART_MAIN);
+                    lv_obj_set_style_text_color(sLbl, lv_color_hex(m_darkMode ? 0x94A3B8 : 0x475569), LV_PART_MAIN);
+                }
+            }
+        }
+    } else if (tag == "Grid") {
+        if (const auto colsAttr = node.attribute("columns"); colsAttr.has_value()) {
+            const int32_t cols = SafeAttributes::parseInt(colsAttr, 2, 1, 12, &m_diagnostics, summary);
+            auto res = std::make_unique<OwnedGridResource>();
+            res->columns = cols;
+            res->colDsc.assign(static_cast<size_t>(cols), LV_GRID_FR(1));
+            res->colDsc.push_back(LV_GRID_TEMPLATE_LAST);
+            res->rowDsc = {LV_GRID_CONTENT, LV_GRID_TEMPLATE_LAST};
+            lv_obj_set_layout(obj, LV_LAYOUT_GRID);
+            lv_obj_set_grid_dsc_array(obj, res->colDsc.data(), res->rowDsc.data());
+            m_gridResources[node.id] = std::move(res);
+            syncGridChildrenLayout(node, obj);
         }
     } else if (tag == "Switch" || tag == "Checkbox") {
         if (tag == "Checkbox") {
@@ -616,30 +1208,52 @@ void LvglReconciler::syncNodePropsAndStyles(
         if (node.controlState.schema == bridge::ControlStateSchema::Numeric) {
             val = node.controlState.numericValue;
         }
-        const int32_t iMin = static_cast<int32_t>(std::lround(rng.min));
-        const int32_t iMax = static_cast<int32_t>(std::lround(rng.max));
-        const int32_t iVal = std::clamp(static_cast<int32_t>(std::lround(val)), iMin, iMax);
-        const lv_anim_enable_t anim = m_reducedMotion ? LV_ANIM_OFF : LV_ANIM_OFF;
 
-        if (tag == "Slider") {
-            lv_slider_set_range(obj, iMin, iMax);
-            lv_slider_set_value(obj, iVal, anim);
-        } else if (tag == "Arc") {
-            lv_arc_set_range(obj, iMin, iMax);
-            lv_arc_set_value(obj, iVal);
-            if (!SafeAttributes::parseExplicitBool(node.attribute("interactive"), true)) {
-                lv_obj_remove_style(obj, nullptr, LV_PART_KNOB);
-                lv_obj_set_clickable(obj, false);
-            }
-        } else if (tag == "Bar" || tag == "ProgressView") {
-            lv_bar_set_range(obj, iMin, iMax);
-            lv_bar_set_value(obj, iVal, anim);
-        } else if (tag == "Spinbox") {
-            lv_spinbox_set_range(obj, iMin, iMax);
+        if (tag == "Spinbox") {
+            lv_obj_t* sb = (binding != nullptr && binding->innerControl != nullptr) ? binding->innerControl : obj;
+            const int32_t iMin = static_cast<int32_t>(std::lround(rng.min));
+            const int32_t iMax = static_cast<int32_t>(std::lround(rng.max));
+            const int32_t iVal = std::clamp(static_cast<int32_t>(std::lround(val)), iMin, iMax);
+            lv_spinbox_set_range(sb, iMin, iMax);
             const int32_t digits = SafeAttributes::parseInt(node.attribute("digits"), 4, 1, 9, &m_diagnostics, summary);
-            lv_spinbox_set_digit_format(obj, static_cast<uint32_t>(digits), 0);
-            lv_spinbox_set_value(obj, iVal);
+            lv_spinbox_set_digit_format(sb, static_cast<uint32_t>(digits), 0);
+            if (const auto stepAttr = node.attribute("step"); stepAttr.has_value()) {
+                const int32_t step = SafeAttributes::parseInt(stepAttr, 1, 1, 10000, &m_diagnostics, summary);
+                lv_spinbox_set_step(sb, static_cast<uint32_t>(step));
+            } else {
+                lv_spinbox_set_step(sb, 1);
+            }
+            lv_spinbox_set_value(sb, iVal);
+        } else {
+            const double scale = shouldScaleFloatRange(rng.min, rng.max, val, node.attribute("step")) ? 1000.0 : 1.0;
+            if (binding != nullptr) {
+                binding->valueScale = scale;
+            }
+            const int32_t iMin = static_cast<int32_t>(std::lround(rng.min * scale));
+            const int32_t iMax = static_cast<int32_t>(std::lround(rng.max * scale));
+            const int32_t iVal = std::clamp(static_cast<int32_t>(std::lround(val * scale)), iMin, iMax);
+
+            if (tag == "Slider") {
+                lv_slider_set_range(obj, iMin, iMax);
+                lv_slider_set_value(obj, iVal, LV_ANIM_OFF);
+            } else if (tag == "Arc") {
+                lv_arc_set_range(obj, iMin, iMax);
+                lv_arc_set_value(obj, iVal);
+                if (!SafeAttributes::parseExplicitBool(node.attribute("interactive"), true)) {
+                    lv_obj_remove_style(obj, nullptr, LV_PART_KNOB);
+                    lv_obj_set_clickable(obj, false);
+                }
+                if (binding != nullptr) {
+                    binding->animateEnabled = SafeAttributes::parsePresenceBool(node.attribute("animate"), "animate");
+                    syncSpinnerAndMotionState(obj, &node, binding);
+                }
+            } else {
+                lv_bar_set_range(obj, iMin, iMax);
+                lv_bar_set_value(obj, iVal, LV_ANIM_OFF);
+            }
         }
+    } else if (tag == "Spinner") {
+        syncSpinnerAndMotionState(obj, &node, binding);
     } else if (tag == "TextArea" || tag == "TextField") {
         if (const auto ph = node.attribute("placeholder"); ph.has_value()) {
             lv_textarea_set_placeholder_text(obj, std::string(*ph).c_str());
@@ -658,27 +1272,78 @@ void LvglReconciler::syncNodePropsAndStyles(
             lv_textarea_set_text(obj, txt.c_str());
         }
     } else if (tag == "Dropdown" || tag == "Roller") {
+        std::vector<std::string> items;
         if (const auto opts = node.attribute("options"); opts.has_value()) {
+            items = splitCsv(*opts, ',');
             std::string normalized;
-            for (const std::string& item : splitCsv(*opts, ',')) {
+            for (const std::string& item : items) {
                 if (!normalized.empty()) normalized.push_back('\n');
                 normalized += item;
             }
-            if (tag == "Dropdown") {
-                lv_dropdown_set_options(obj, normalized.c_str());
-            } else {
-                lv_roller_set_options(obj, normalized.c_str(), LV_ROLLER_MODE_NORMAL);
+            if (binding == nullptr || binding->lastOptionsStr != normalized) {
+                const uint32_t prevSel = (tag == "Dropdown")
+                    ? lv_dropdown_get_selected(obj)
+                    : lv_roller_get_selected(obj);
+                if (tag == "Dropdown") {
+                    lv_dropdown_set_options(obj, normalized.c_str());
+                } else {
+                    lv_roller_set_options(obj, normalized.c_str(), LV_ROLLER_MODE_NORMAL);
+                }
+                if (binding != nullptr) {
+                    binding->lastOptionsStr = normalized;
+                }
+                if (!items.empty()) {
+                    const uint32_t clamped = std::min<uint32_t>(prevSel, static_cast<uint32_t>(items.size() - 1));
+                    if (tag == "Dropdown") lv_dropdown_set_selected(obj, clamped);
+                    else lv_roller_set_selected(obj, clamped, LV_ANIM_OFF);
+                }
             }
         }
-        if (const auto sel = node.attribute("selected"); sel.has_value()) {
-            const uint32_t idx = static_cast<uint32_t>(
+        std::optional<uint32_t> desiredIdx;
+        if (node.controlState.schema == bridge::ControlStateSchema::Selection
+            && !node.controlState.listValues.empty()) {
+            const std::string& target = node.controlState.listValues.front();
+            for (size_t i = 0; i < items.size(); ++i) {
+                if (items[i] == target) {
+                    desiredIdx = static_cast<uint32_t>(i);
+                    break;
+                }
+            }
+            if (!desiredIdx.has_value()) {
+                const int32_t parsed = SafeAttributes::parseInt(target, -1, 0, 1024);
+                if (parsed >= 0) desiredIdx = static_cast<uint32_t>(parsed);
+            }
+        } else if (const auto sel = node.attribute("selected"); sel.has_value()) {
+            desiredIdx = static_cast<uint32_t>(
                 SafeAttributes::parseInt(sel, 0, 0, 1024, &m_diagnostics, summary));
+        }
+        if (desiredIdx.has_value()) {
+            const uint32_t idx = items.empty()
+                ? *desiredIdx
+                : std::min<uint32_t>(*desiredIdx, static_cast<uint32_t>(items.size() - 1));
             if (tag == "Dropdown") {
                 lv_dropdown_set_selected(obj, idx);
             } else {
                 lv_roller_set_selected(obj, idx, LV_ANIM_OFF);
             }
         }
+    } else if (tag == "TabView") {
+        if (node.controlState.schema == bridge::ControlStateSchema::Selection
+            && !node.controlState.listValues.empty()) {
+            const int32_t idx = SafeAttributes::parseInt(node.controlState.listValues.front(), -1, 0, 64);
+            if (idx >= 0) {
+                lv_tabview_set_active(obj, static_cast<uint32_t>(idx), LV_ANIM_OFF);
+            }
+        } else if (const auto sel = node.attribute("selected"); sel.has_value()) {
+            const int32_t idx = SafeAttributes::parseInt(sel, 0, 0, 64, &m_diagnostics, summary);
+            lv_tabview_set_active(obj, static_cast<uint32_t>(idx), LV_ANIM_OFF);
+        }
+    } else if (tag == "Keyboard") {
+        const auto modeAttr = node.attribute("mode");
+        if (modeAttr == "number") lv_keyboard_set_mode(obj, LV_KEYBOARD_MODE_NUMBER);
+        else if (modeAttr == "special") lv_keyboard_set_mode(obj, LV_KEYBOARD_MODE_SPECIAL);
+        else if (modeAttr == "text_upper") lv_keyboard_set_mode(obj, LV_KEYBOARD_MODE_TEXT_UPPER);
+        else lv_keyboard_set_mode(obj, LV_KEYBOARD_MODE_TEXT_LOWER);
     } else if (tag == "Led") {
         if (const auto col = node.attribute("color"); col.has_value()) {
             if (const auto argb = SafeAttributes::parseColorArgb(*col); argb.has_value()) {
@@ -686,26 +1351,35 @@ void LvglReconciler::syncNodePropsAndStyles(
             }
         }
         const bool isOn = SafeAttributes::parseExplicitBool(node.attribute("on"), true);
-        if (isOn) {
-            lv_led_on(obj);
-        } else {
-            lv_led_off(obj);
-        }
+        if (isOn) lv_led_on(obj);
+        else lv_led_off(obj);
     } else if (tag == "Calendar") {
-        const uint32_t year = static_cast<uint32_t>(SafeAttributes::parseInt(node.attribute("year"), 2026, 1970, 2200, &m_diagnostics, summary));
-        const uint32_t month = static_cast<uint32_t>(SafeAttributes::parseInt(node.attribute("month"), 12, 1, 12, &m_diagnostics, summary));
-        const uint32_t day = static_cast<uint32_t>(SafeAttributes::parseInt(node.attribute("day"), 13, 1, 31, &m_diagnostics, summary));
+        uint32_t year = static_cast<uint32_t>(SafeAttributes::parseInt(node.attribute("year"), 2026, 1970, 2200, &m_diagnostics, summary));
+        uint32_t month = static_cast<uint32_t>(SafeAttributes::parseInt(node.attribute("month"), 12, 1, 12, &m_diagnostics, summary));
+        uint32_t day = static_cast<uint32_t>(SafeAttributes::parseInt(node.attribute("day"), 13, 1, 31, &m_diagnostics, summary));
+        if (node.controlState.schema == bridge::ControlStateSchema::Date
+            && !node.controlState.textValue.empty()) {
+            (void)parseIsoDate(node.controlState.textValue, year, month, day);
+        }
         lv_calendar_set_today_date(obj, year, month, day);
         lv_calendar_set_month_shown(obj, year, month);
-    } else if (tag == "Chart") {
-        const auto chartType = node.attribute("type");
-        if (chartType == "bar") {
-            lv_chart_set_type(obj, LV_CHART_TYPE_BAR);
-        } else if (chartType == "scatter") {
-            lv_chart_set_type(obj, LV_CHART_TYPE_SCATTER);
-        } else {
-            lv_chart_set_type(obj, LV_CHART_TYPE_LINE);
+        if (binding != nullptr) {
+            binding->highlightedDate.year = static_cast<uint16_t>(year);
+            binding->highlightedDate.month = static_cast<uint8_t>(month);
+            binding->highlightedDate.day = static_cast<uint8_t>(day);
+            binding->hasHighlightedDate = true;
+            lv_calendar_set_highlighted_dates(obj, &binding->highlightedDate, 1);
         }
+    } else if (tag == "Chart") {
+        // Remove all prior series before re-adding to eliminate leaks & duplicate plots!
+        while (lv_chart_series_t* oldSer = lv_chart_get_series_next(obj, nullptr)) {
+            lv_chart_remove_series(obj, oldSer);
+        }
+        const auto chartType = node.attribute("type");
+        if (chartType == "bar") lv_chart_set_type(obj, LV_CHART_TYPE_BAR);
+        else if (chartType == "scatter") lv_chart_set_type(obj, LV_CHART_TYPE_SCATTER);
+        else lv_chart_set_type(obj, LV_CHART_TYPE_LINE);
+
         const SafeRange rng = SafeAttributes::parseRange(
             node.attribute("min"), node.attribute("max"), std::nullopt, 0.0, 100.0, &m_diagnostics, summary);
         lv_chart_set_axis_range(
@@ -732,6 +1406,32 @@ void LvglReconciler::syncNodePropsAndStyles(
                 }
             }
         }
+    } else if (tag == "Canvas") {
+        const uint32_t w = static_cast<uint32_t>(std::clamp<int32_t>(
+            static_cast<int32_t>(std::lround(SafeAttributes::parseNonNegativeExtent(node.attribute("width"), 240.0, &m_diagnostics, summary))),
+            32, 1024));
+        const uint32_t h = static_cast<uint32_t>(std::clamp<int32_t>(
+            static_cast<int32_t>(std::lround(SafeAttributes::parseNonNegativeExtent(node.attribute("height"), 76.0, &m_diagnostics, summary))),
+            24, 512));
+
+        uint32_t bgArgb = m_darkMode ? 0xFF0F172Au : 0xFFF8FAFCu;
+        if (const auto fillAttr = node.attribute("fill"); fillAttr.has_value()) {
+            if (const auto parsed = SafeAttributes::parseColorArgb(*fillAttr); parsed.has_value()) {
+                bgArgb = *parsed;
+            }
+        }
+
+        auto& slot = m_canvasResources[node.id];
+        if (!slot || slot->width != w || slot->height != h || slot->drawBuf == nullptr) {
+            slot = std::make_unique<OwnedCanvasResource>();
+            slot->width = w;
+            slot->height = h;
+            slot->drawBuf = lv_draw_buf_create(w, h, LV_COLOR_FORMAT_ARGB8888, 0);
+        }
+        if (slot->drawBuf != nullptr) {
+            lv_canvas_set_draw_buf(obj, slot->drawBuf);
+            drawTelemetryCanvas(obj, w, h, bgArgb, m_darkMode);
+        }
     } else if (tag == "Table") {
         const auto headersAttr = node.attribute("headers");
         const auto dataAttr = node.attribute("data");
@@ -751,9 +1451,7 @@ void LvglReconciler::syncNodePropsAndStyles(
         std::vector<std::vector<std::string>> rows;
         for (const std::string& rs : rowStrings) {
             auto cols = splitCsv(rs, ',');
-            if (cols.size() > kMaxCols) {
-                cols.resize(kMaxCols);
-            }
+            if (cols.size() > kMaxCols) cols.resize(kMaxCols);
             colCount = std::max(colCount, static_cast<uint32_t>(cols.size()));
             rows.push_back(std::move(cols));
         }
@@ -775,13 +1473,10 @@ void LvglReconciler::syncNodePropsAndStyles(
         }
     } else if (tag == "Scale") {
         const auto modeAttr = node.attribute("mode");
-        if (modeAttr == "round") {
-            lv_scale_set_mode(obj, LV_SCALE_MODE_ROUND_INNER);
-        } else if (modeAttr == "vertical") {
-            lv_scale_set_mode(obj, LV_SCALE_MODE_VERTICAL_LEFT);
-        } else {
-            lv_scale_set_mode(obj, LV_SCALE_MODE_HORIZONTAL_BOTTOM);
-        }
+        if (modeAttr == "round") lv_scale_set_mode(obj, LV_SCALE_MODE_ROUND_INNER);
+        else if (modeAttr == "vertical") lv_scale_set_mode(obj, LV_SCALE_MODE_VERTICAL_LEFT);
+        else lv_scale_set_mode(obj, LV_SCALE_MODE_HORIZONTAL_BOTTOM);
+
         const SafeRange rng = SafeAttributes::parseRange(
             node.attribute("min"), node.attribute("max"), std::nullopt, 0.0, 100.0, &m_diagnostics, summary);
         lv_scale_set_range(
@@ -823,15 +1518,10 @@ void LvglReconciler::syncNodePropsAndStyles(
                 SafeAttributes::parseNonNegativeExtent(w, 2.0, &m_diagnostics, summary)));
             lv_obj_set_style_line_width(obj, lw, LV_PART_MAIN);
         }
-    } else if (tag == "Image" || tag == "AsyncImage") {
-        const auto srcAttr = node.attribute("src");
-        std::shared_ptr<const DecodedImageBuffer> imgBuf;
-        if (srcAttr.has_value() && !srcAttr->empty()) {
-            imgBuf = m_imageLoader.load(*srcAttr, &m_diagnostics, summary);
-        }
-
-        if (tag == "Image") {
-            if (imgBuf && imgBuf->width > 0 && imgBuf->height > 0) {
+    } else if (tag == "ImageButton") {
+        if (const auto srcAttr = node.attribute("src"); srcAttr.has_value() && !srcAttr->empty()) {
+            if (auto imgBuf = m_imageLoader.load(*srcAttr, &m_diagnostics, summary);
+                imgBuf && imgBuf->width > 0 && imgBuf->height > 0) {
                 auto owned = std::make_unique<OwnedImageResource>();
                 owned->pixels = imgBuf;
                 owned->dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
@@ -841,33 +1531,48 @@ void LvglReconciler::syncNodePropsAndStyles(
                 owned->dsc.header.stride = imgBuf->width * 4u;
                 owned->dsc.data_size = static_cast<uint32_t>(imgBuf->argb8888.size());
                 owned->dsc.data = imgBuf->argb8888.data();
-                lv_image_set_src(obj, &owned->dsc);
+                lv_imagebutton_set_src(obj, LV_IMAGEBUTTON_STATE_RELEASED, nullptr, &owned->dsc, nullptr);
+                lv_obj_set_size(obj, static_cast<int32_t>(imgBuf->width), static_cast<int32_t>(imgBuf->height));
                 m_imageResources[node.id] = std::move(owned);
+            }
+        }
+    } else if (tag == "Image" || tag == "AsyncImage") {
+        const auto srcAttr = node.attribute("src");
+        auto bindDecodedImage = [&](lv_obj_t* targetImg, const std::shared_ptr<const DecodedImageBuffer>& buf) {
+            auto owned = std::make_unique<OwnedImageResource>();
+            owned->pixels = buf;
+            owned->dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+            owned->dsc.header.cf = LV_COLOR_FORMAT_ARGB8888;
+            owned->dsc.header.w = buf->width;
+            owned->dsc.header.h = buf->height;
+            owned->dsc.header.stride = buf->width * 4u;
+            owned->dsc.data_size = static_cast<uint32_t>(buf->argb8888.size());
+            owned->dsc.data = buf->argb8888.data();
+            lv_image_set_src(targetImg, &owned->dsc);
+            m_imageResources[node.id] = std::move(owned);
+        };
+
+        if (tag == "Image") {
+            if (srcAttr.has_value() && !srcAttr->empty()) {
+                if (auto imgBuf = m_imageLoader.load(*srcAttr, &m_diagnostics, summary);
+                    imgBuf && imgBuf->width > 0 && imgBuf->height > 0) {
+                    bindDecodedImage(obj, imgBuf);
+                }
             }
         } else {
             // AsyncImage with phase.empty / phase.success / phase.failure template slots (`SPEC.md` §10.2)
             lv_obj_clean(obj);
-            if (!srcAttr.has_value() || srcAttr->empty()) {
+            auto renderEmptyPhase = [&]() {
                 if (const FyreNode* slot = findTemplateSlotChild(node, "phase.empty", lookup)) {
-                    (void)buildSubtreeIterative(lookup, slot->id, obj);
+                    for (bridge::NodeId cid : slot->childIds) {
+                        (void)buildSubtreeIterative(lookup, cid, obj);
+                    }
                 } else {
                     lv_obj_t* sp = lv_spinner_create(obj);
                     lv_obj_set_size(sp, 32, 32);
                 }
-            } else if (imgBuf && imgBuf->width > 0 && imgBuf->height > 0) {
-                lv_obj_t* imgObj = lv_image_create(obj);
-                auto owned = std::make_unique<OwnedImageResource>();
-                owned->pixels = imgBuf;
-                owned->dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
-                owned->dsc.header.cf = LV_COLOR_FORMAT_ARGB8888;
-                owned->dsc.header.w = imgBuf->width;
-                owned->dsc.header.h = imgBuf->height;
-                owned->dsc.header.stride = imgBuf->width * 4u;
-                owned->dsc.data_size = static_cast<uint32_t>(imgBuf->argb8888.size());
-                owned->dsc.data = imgBuf->argb8888.data();
-                lv_image_set_src(imgObj, &owned->dsc);
-                m_imageResources[node.id] = std::move(owned);
-            } else {
+            };
+            auto renderFailurePhase = [&]() {
                 if (const FyreNode* slot = findTemplateSlotChild(node, "phase.failure", lookup)) {
                     for (bridge::NodeId cid : slot->childIds) {
                         (void)buildSubtreeIterative(lookup, cid, obj);
@@ -878,7 +1583,64 @@ void LvglReconciler::syncNodePropsAndStyles(
                         ? std::string(*node.attribute("alt"))
                         : std::string("Image failed to load");
                     lv_label_set_text(altLbl, altText.c_str());
-                    lv_obj_set_style_text_color(altLbl, lv_color_hex(0xF87171), LV_PART_MAIN);
+                    lv_obj_set_style_text_color(altLbl, lv_color_hex(0xEF4444), LV_PART_MAIN);
+                }
+            };
+            auto renderSuccessPhase = [&](const std::shared_ptr<const DecodedImageBuffer>& buf) {
+                lv_obj_t* imgObj = lv_image_create(obj);
+                bindDecodedImage(imgObj, buf);
+                if (const FyreNode* slot = findTemplateSlotChild(node, "phase.success", lookup)) {
+                    for (bridge::NodeId cid : slot->childIds) {
+                        (void)buildSubtreeIterative(lookup, cid, obj);
+                    }
+                }
+            };
+
+            if (!srcAttr.has_value() || srcAttr->empty()) {
+                renderEmptyPhase();
+            } else {
+                bool isInstant = false;
+                auto imgBuf = m_imageLoader.tryLoadInstant(*srcAttr, isInstant, &m_diagnostics, summary);
+                if (isInstant) {
+                    if (imgBuf && imgBuf->width > 0 && imgBuf->height > 0) {
+                        renderSuccessPhase(imgBuf);
+                    } else {
+                        renderFailurePhase();
+                    }
+                } else {
+                    // Schedule non-blocking background fetch so the SDL2 frame loop never stalls!
+                    renderEmptyPhase();
+                    const bridge::NodeId capturedId = node.id;
+                    const std::weak_ptr<bool> weakAlive = m_aliveToken;
+                    m_imageLoader.loadAsync(
+                        *srcAttr,
+                        [this, capturedId, weakAlive](std::shared_ptr<const DecodedImageBuffer> loaded) {
+                            auto alive = weakAlive.lock();
+                            if (!alive || !(*alive)) return;
+                            lv_obj_t* containerObj = widgetForNode(capturedId);
+                            if (containerObj == nullptr || !lv_is_initialized()) return;
+                            lv_obj_clean(containerObj);
+                            if (loaded && loaded->width > 0 && loaded->height > 0) {
+                                lv_obj_t* imgObj = lv_image_create(containerObj);
+                                auto owned = std::make_unique<OwnedImageResource>();
+                                owned->pixels = loaded;
+                                owned->dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+                                owned->dsc.header.cf = LV_COLOR_FORMAT_ARGB8888;
+                                owned->dsc.header.w = loaded->width;
+                                owned->dsc.header.h = loaded->height;
+                                owned->dsc.header.stride = loaded->width * 4u;
+                                owned->dsc.data_size = static_cast<uint32_t>(loaded->argb8888.size());
+                                owned->dsc.data = loaded->argb8888.data();
+                                lv_image_set_src(imgObj, &owned->dsc);
+                                m_imageResources[capturedId] = std::move(owned);
+                            } else {
+                                lv_obj_t* errLbl = lv_label_create(containerObj);
+                                lv_label_set_text(errLbl, "Image failed to load");
+                                lv_obj_set_style_text_color(errLbl, lv_color_hex(0xEF4444), LV_PART_MAIN);
+                            }
+                        },
+                        &m_diagnostics,
+                        summary);
                 }
             }
         }
@@ -923,6 +1685,10 @@ void LvglReconciler::syncNodePropsAndStyles(
                     SafeAttributes::parseNonNegativeExtent(rAttr, 12.0, &m_diagnostics, summary)));
                 lv_obj_set_style_radius(obj, r, LV_PART_MAIN);
             }
+            if (binding != nullptr) {
+                binding->animateEnabled = SafeAttributes::parsePresenceBool(node.attribute("animate"), "animate");
+                syncSpinnerAndMotionState(obj, &node, binding);
+            }
         }
         if (const auto fill = node.attribute("fill"); fill.has_value()) {
             if (const auto argb = SafeAttributes::parseColorArgb(*fill); argb.has_value()) {
@@ -940,414 +1706,19 @@ void LvglReconciler::syncNodePropsAndStyles(
         lv_obj_clean(obj);
         lv_obj_t* tLbl = lv_label_create(obj);
         lv_label_set_text(tLbl, std::string(node.attribute("title").value_or("Unavailable")).c_str());
-        lv_obj_set_style_text_font(tLbl, &lv_font_montserrat_18, LV_PART_MAIN);
-        lv_obj_set_style_text_color(tLbl, lv_color_hex(0xF8FAFC), LV_PART_MAIN);
+        lv_obj_set_style_text_font(tLbl, &lv_font_montserrat_20, LV_PART_MAIN);
+        lv_obj_set_style_text_color(tLbl, lv_color_hex(m_darkMode ? 0xF8FAFC : 0x0F172A), LV_PART_MAIN);
         if (const auto desc = node.attribute("description"); desc.has_value()) {
             lv_obj_t* dLbl = lv_label_create(obj);
             lv_label_set_text(dLbl, std::string(*desc).c_str());
-            lv_obj_set_style_text_color(dLbl, lv_color_hex(0x94A3B8), LV_PART_MAIN);
+            lv_obj_set_style_text_color(dLbl, lv_color_hex(m_darkMode ? 0x94A3B8 : 0x475569), LV_PART_MAIN);
         }
     }
 
     m_suppressControlCallbacks = false;
 
     // Apply VSS resolved styles or inline style="..."
-    applyModifiersToObject(node, obj, lookup);
-}
-
-void LvglReconciler::applyModifiersToObject(
-    const FyreNode& node,
-    lv_obj_t* obj,
-    const std::function<const FyreNode*(bridge::NodeId)>& lookup) {
-    std::vector<std::string> statements;
-    if (node.resolvedStyleStatements.has_value() && !node.resolvedStyleStatements->empty()) {
-        statements = *node.resolvedStyleStatements;
-    } else if (const auto inlineStyle = node.attribute("style"); inlineStyle.has_value() && !inlineStyle->empty()) {
-        statements.emplace_back(*inlineStyle);
-    }
-    if (statements.empty()) {
-        return;
-    }
-
-    const std::string summary = "<" + node.tagName + "#" + std::to_string(node.id) + ">";
-    const auto calls = m_modifierParser.parseAndPartitionStatements(
-        statements,
-        node.tagName,
-        node.attributes,
-        m_registry.modifierGeneration(),
-        &m_diagnostics,
-        summary);
-
-    for (const ParsedModifierCall& call : calls) {
-        // Custom modifiers evaluate in LIFO order before built-in fallback (`SPEC.md` §7.2)
-        if (m_registry.hasCustomModifier(call.name)) {
-            if (m_registry.applyCustomModifier(call, node, obj, &m_diagnostics)) {
-                continue;
-            }
-        }
-        applySingleBuiltInModifier(call, node, obj, lookup);
-    }
-}
-
-void LvglReconciler::applySingleBuiltInModifier(
-    const ParsedModifierCall& call,
-    const FyreNode& node,
-    lv_obj_t* obj,
-    const std::function<const FyreNode*(bridge::NodeId)>& lookup) {
-    const std::string summary = "<" + node.tagName + "#" + std::to_string(node.id) + ">";
-    const std::string& m = call.name;
-
-    if (!ModifierParser::isBuiltInModifier(m)) {
-        m_diagnostics.emit(
-            DiagnosticSeverity::Warning,
-            DiagnosticCategory::Modifier,
-            DiagCode::kModUnknown,
-            "Unknown LVGL modifier '" + m + "'",
-            summary);
-        return;
-    }
-
-    auto emitBadArgs = [&](std::string_view hint) {
-        m_diagnostics.emit(
-            DiagnosticSeverity::Warning,
-            DiagnosticCategory::Modifier,
-            DiagCode::kModInvalidArgs,
-            "Invalid arguments for modifier '" + m + "'",
-            summary,
-            hint);
-    };
-
-    auto requireNumber = [&](size_t idx, int32_t& out) -> bool {
-        if (idx >= call.args.size() || call.args[idx].kind != ModifierArg::Kind::Number) {
-            emitBadArgs("Expected finite numeric argument");
-            return false;
-        }
-        out = static_cast<int32_t>(std::lround(call.args[idx].numberValue));
-        return true;
-    };
-
-    auto requireColor = [&](size_t idx, uint32_t& out) -> bool {
-        if (idx >= call.args.size()) {
-            emitBadArgs("Expected color argument");
-            return false;
-        }
-        if (call.args[idx].kind == ModifierArg::Kind::Color) {
-            out = call.args[idx].colorArgb;
-            return true;
-        }
-        if (const auto parsed = SafeAttributes::parseColorArgb(call.args[idx].rawText); parsed.has_value()) {
-            out = *parsed;
-            return true;
-        }
-        emitBadArgs("Expected hex, rgb(), rgba(), hsl(), or named color");
-        return false;
-    };
-
-    if (m == "bg_color" || m == "background" || m == "fill") {
-        uint32_t argb = 0;
-        if (requireColor(0, argb)) {
-            lv_obj_set_style_bg_color(obj, argbToLvColor(argb), LV_PART_MAIN);
-            lv_obj_set_style_bg_opa(obj, alphaToLvOpa(argb), LV_PART_MAIN);
-        }
-    } else if (m == "bg_opa" || m == "opa" || m == "opacity") {
-        if (call.args.empty()) { emitBadArgs("Expected opacity"); return; }
-        lv_opa_t opa = LV_OPA_COVER;
-        if (call.args[0].kind == ModifierArg::Kind::Percent) {
-            opa = static_cast<lv_opa_t>(std::clamp(std::lround(call.args[0].numberValue * 2.55), 0l, 255l));
-        } else if (call.args[0].kind == ModifierArg::Kind::Number) {
-            const double v = call.args[0].numberValue;
-            opa = (v <= 1.0 && v >= 0.0 && (m == "opacity" || v <= 1.0))
-                ? static_cast<lv_opa_t>(std::clamp(std::lround(v * 255.0), 0l, 255l))
-                : static_cast<lv_opa_t>(std::clamp(std::lround(v), 0l, 255l));
-        } else {
-            emitBadArgs("Expected 0..1, 0..255, or %");
-            return;
-        }
-        if (m == "bg_opa") {
-            lv_obj_set_style_bg_opa(obj, opa, LV_PART_MAIN);
-        } else {
-            lv_obj_set_style_opa(obj, opa, LV_PART_MAIN);
-        }
-    } else if (m == "bg_grad_color") {
-        uint32_t argb = 0;
-        if (requireColor(0, argb)) {
-            lv_obj_set_style_bg_grad_color(obj, argbToLvColor(argb), LV_PART_MAIN);
-            lv_obj_set_style_bg_grad_dir(obj, LV_GRAD_DIR_VER, LV_PART_MAIN);
-        }
-    } else if (m == "bg_grad_dir") {
-        if (call.args.empty()) { emitBadArgs("Expected hor|ver|none"); return; }
-        const std::string& d = call.args[0].rawText;
-        lv_grad_dir_t dir = LV_GRAD_DIR_NONE;
-        if (d == "hor" || d == ".hor" || d == "horizontal") dir = LV_GRAD_DIR_HOR;
-        else if (d == "ver" || d == ".ver" || d == "vertical") dir = LV_GRAD_DIR_VER;
-        lv_obj_set_style_bg_grad_dir(obj, dir, LV_PART_MAIN);
-    } else if (m == "text_color") {
-        uint32_t argb = 0;
-        if (requireColor(0, argb)) {
-            lv_obj_set_style_text_color(obj, argbToLvColor(argb), LV_PART_MAIN);
-            const uint32_t cnt = lv_obj_get_child_count(obj);
-            for (uint32_t i = 0; i < cnt; ++i) {
-                lv_obj_t* c = lv_obj_get_child(obj, static_cast<int32_t>(i));
-                if (lv_obj_check_type(c, &lv_label_class) && lv_obj_get_user_data(c) == nullptr) {
-                    lv_obj_set_style_text_color(c, argbToLvColor(argb), LV_PART_MAIN);
-                }
-            }
-        }
-    } else if (m == "text_font") {
-        if (call.args.empty()) { emitBadArgs("Expected font size or family"); return; }
-        const lv_font_t* font = nullptr;
-        if (call.args[0].kind == ModifierArg::Kind::Number) {
-            font = FyreFontRegistry::builtInFontForSize(static_cast<int32_t>(std::lround(call.args[0].numberValue)));
-        } else {
-            int32_t sz = 14;
-            if (call.args.size() > 1 && call.args[1].kind == ModifierArg::Kind::Number) {
-                sz = static_cast<int32_t>(std::lround(call.args[1].numberValue));
-            }
-            font = m_fontRegistry.resolveFont(call.args[0].rawText, 400, bridge::FontStyle::Normal, sz);
-        }
-        if (font != nullptr) {
-            lv_obj_set_style_text_font(obj, font, LV_PART_MAIN);
-        }
-    } else if (m == "text_align") {
-        if (call.args.empty()) { emitBadArgs("Expected left|center|right"); return; }
-        lv_obj_set_style_text_align(obj, parseLvTextAlign(call.args[0].rawText), LV_PART_MAIN);
-    } else if (m == "text_decor") {
-        if (call.args.empty()) { emitBadArgs("Expected underline|strikethrough|none"); return; }
-        lv_text_decor_t dec = LV_TEXT_DECOR_NONE;
-        if (call.args[0].rawText.find("underline") != std::string::npos) dec = LV_TEXT_DECOR_UNDERLINE;
-        else if (call.args[0].rawText.find("strike") != std::string::npos) dec = LV_TEXT_DECOR_STRIKETHROUGH;
-        lv_obj_set_style_text_decor(obj, dec, LV_PART_MAIN);
-    } else if (m == "text_letter_space") {
-        int32_t v = 0;
-        if (requireNumber(0, v)) lv_obj_set_style_text_letter_space(obj, v, LV_PART_MAIN);
-    } else if (m == "text_line_space") {
-        int32_t v = 0;
-        if (requireNumber(0, v)) lv_obj_set_style_text_line_space(obj, v, LV_PART_MAIN);
-    } else if (m == "text_opa") {
-        int32_t v = 255;
-        if (requireNumber(0, v)) lv_obj_set_style_text_opa(obj, static_cast<lv_opa_t>(std::clamp(v, 0, 255)), LV_PART_MAIN);
-    } else if (m == "bold") {
-        lv_obj_set_style_text_font(obj, &lv_font_montserrat_16, LV_PART_MAIN);
-    } else if (m == "italic") {
-        lv_obj_set_style_text_letter_space(obj, 1, LV_PART_MAIN);
-    } else if (m == "pad_all" || m == "padding") {
-        int32_t v = 0;
-        if (requireNumber(0, v)) lv_obj_set_style_pad_all(obj, std::max(0, v), LV_PART_MAIN);
-    } else if (m == "pad_hor") {
-        int32_t v = 0;
-        if (requireNumber(0, v)) lv_obj_set_style_pad_hor(obj, std::max(0, v), LV_PART_MAIN);
-    } else if (m == "pad_ver") {
-        int32_t v = 0;
-        if (requireNumber(0, v)) lv_obj_set_style_pad_ver(obj, std::max(0, v), LV_PART_MAIN);
-    } else if (m == "pad_top") {
-        int32_t v = 0;
-        if (requireNumber(0, v)) lv_obj_set_style_pad_top(obj, std::max(0, v), LV_PART_MAIN);
-    } else if (m == "pad_bottom") {
-        int32_t v = 0;
-        if (requireNumber(0, v)) lv_obj_set_style_pad_bottom(obj, std::max(0, v), LV_PART_MAIN);
-    } else if (m == "pad_left") {
-        int32_t v = 0;
-        if (requireNumber(0, v)) lv_obj_set_style_pad_left(obj, std::max(0, v), LV_PART_MAIN);
-    } else if (m == "pad_right") {
-        int32_t v = 0;
-        if (requireNumber(0, v)) lv_obj_set_style_pad_right(obj, std::max(0, v), LV_PART_MAIN);
-    } else if (m == "pad_row") {
-        int32_t v = 0;
-        if (requireNumber(0, v)) lv_obj_set_style_pad_row(obj, std::max(0, v), LV_PART_MAIN);
-    } else if (m == "pad_column") {
-        int32_t v = 0;
-        if (requireNumber(0, v)) lv_obj_set_style_pad_column(obj, std::max(0, v), LV_PART_MAIN);
-    } else if (m == "radius" || m == "corner_radius") {
-        if (!call.args.empty() && (call.args[0].rawText == ".circle" || call.args[0].rawText == "circle")) {
-            lv_obj_set_style_radius(obj, LV_RADIUS_CIRCLE, LV_PART_MAIN);
-        } else {
-            int32_t v = 0;
-            if (requireNumber(0, v)) lv_obj_set_style_radius(obj, std::max(0, v), LV_PART_MAIN);
-        }
-    } else if (m == "border_width") {
-        int32_t v = 0;
-        if (requireNumber(0, v)) lv_obj_set_style_border_width(obj, std::max(0, v), LV_PART_MAIN);
-    } else if (m == "border_color" || m == "stroke") {
-        uint32_t argb = 0;
-        if (requireColor(0, argb)) {
-            lv_obj_set_style_border_color(obj, argbToLvColor(argb), LV_PART_MAIN);
-            lv_obj_set_style_border_opa(obj, alphaToLvOpa(argb), LV_PART_MAIN);
-            if (m == "stroke" && call.args.size() > 1 && call.args[1].kind == ModifierArg::Kind::Number) {
-                lv_obj_set_style_border_width(
-                    obj, std::max(0, static_cast<int32_t>(std::lround(call.args[1].numberValue))), LV_PART_MAIN);
-            }
-        }
-    } else if (m == "border_opa") {
-        int32_t v = 255;
-        if (requireNumber(0, v)) lv_obj_set_style_border_opa(obj, static_cast<lv_opa_t>(std::clamp(v, 0, 255)), LV_PART_MAIN);
-    } else if (m == "outline_width") {
-        int32_t v = 0;
-        if (requireNumber(0, v)) lv_obj_set_style_outline_width(obj, std::max(0, v), LV_PART_MAIN);
-    } else if (m == "outline_color") {
-        uint32_t argb = 0;
-        if (requireColor(0, argb)) lv_obj_set_style_outline_color(obj, argbToLvColor(argb), LV_PART_MAIN);
-    } else if (m == "outline_pad") {
-        int32_t v = 0;
-        if (requireNumber(0, v)) lv_obj_set_style_outline_pad(obj, v, LV_PART_MAIN);
-    } else if (m == "shadow_width") {
-        int32_t v = 0;
-        if (requireNumber(0, v)) lv_obj_set_style_shadow_width(obj, std::max(0, v), LV_PART_MAIN);
-    } else if (m == "shadow_color") {
-        uint32_t argb = 0;
-        if (requireColor(0, argb)) lv_obj_set_style_shadow_color(obj, argbToLvColor(argb), LV_PART_MAIN);
-    } else if (m == "shadow_opa") {
-        int32_t v = 128;
-        if (requireNumber(0, v)) lv_obj_set_style_shadow_opa(obj, static_cast<lv_opa_t>(std::clamp(v, 0, 255)), LV_PART_MAIN);
-    } else if (m == "shadow_ofs_x") {
-        int32_t v = 0;
-        if (requireNumber(0, v)) lv_obj_set_style_shadow_offset_x(obj, v, LV_PART_MAIN);
-    } else if (m == "shadow_ofs_y") {
-        int32_t v = 0;
-        if (requireNumber(0, v)) lv_obj_set_style_shadow_offset_y(obj, v, LV_PART_MAIN);
-    } else if (m == "width" || m == "height") {
-        if (call.args.empty()) { emitBadArgs("Expected px, %, or content"); return; }
-        int32_t dim = LV_SIZE_CONTENT;
-        if (call.args[0].kind == ModifierArg::Kind::Percent) {
-            dim = lv_pct(static_cast<int32_t>(std::lround(call.args[0].numberValue)));
-        } else if (call.args[0].kind == ModifierArg::Kind::Number) {
-            dim = std::max(0, static_cast<int32_t>(std::lround(call.args[0].numberValue)));
-        } else if (call.args[0].rawText == "content" || call.args[0].rawText == ".content") {
-            dim = LV_SIZE_CONTENT;
-        } else {
-            emitBadArgs("Expected numeric width/height, %, or content");
-            return;
-        }
-        if (m == "width") lv_obj_set_width(obj, dim);
-        else lv_obj_set_height(obj, dim);
-    } else if (m == "size") {
-        int32_t w = 0, h = 0;
-        if (requireNumber(0, w)) {
-            if (call.args.size() > 1 && call.args[1].kind == ModifierArg::Kind::Number) {
-                h = static_cast<int32_t>(std::lround(call.args[1].numberValue));
-            } else {
-                h = w;
-            }
-            lv_obj_set_size(obj, std::max(0, w), std::max(0, h));
-        }
-    } else if (m == "min_width") {
-        int32_t v = 0;
-        if (requireNumber(0, v)) lv_obj_set_style_min_width(obj, std::max(0, v), LV_PART_MAIN);
-    } else if (m == "max_width") {
-        int32_t v = 0;
-        if (requireNumber(0, v)) lv_obj_set_style_max_width(obj, std::max(0, v), LV_PART_MAIN);
-    } else if (m == "min_height") {
-        int32_t v = 0;
-        if (requireNumber(0, v)) lv_obj_set_style_min_height(obj, std::max(0, v), LV_PART_MAIN);
-    } else if (m == "max_height") {
-        int32_t v = 0;
-        if (requireNumber(0, v)) lv_obj_set_style_max_height(obj, std::max(0, v), LV_PART_MAIN);
-    } else if (m == "flex_grow") {
-        int32_t v = 1;
-        if (requireNumber(0, v)) lv_obj_set_flex_grow(obj, static_cast<uint8_t>(std::clamp(v, 0, 255)));
-    } else if (m == "flex_flow") {
-        if (call.args.empty()) { emitBadArgs("Expected row|column|row_wrap"); return; }
-        const std::string& f = call.args[0].rawText;
-        lv_flex_flow_t flow = LV_FLEX_FLOW_COLUMN;
-        if (f.find("row_wrap") != std::string::npos) flow = LV_FLEX_FLOW_ROW_WRAP;
-        else if (f.find("row") != std::string::npos) flow = LV_FLEX_FLOW_ROW;
-        lv_obj_set_flex_flow(obj, flow);
-    } else if (m == "align") {
-        if (call.args.empty()) { emitBadArgs("Expected alignment enum"); return; }
-        lv_obj_set_align(obj, parseLvAlign(call.args[0].rawText));
-    } else if (m == "arc_color") {
-        uint32_t argb = 0;
-        if (requireColor(0, argb)) lv_obj_set_style_arc_color(obj, argbToLvColor(argb), LV_PART_INDICATOR);
-    } else if (m == "arc_width") {
-        int32_t v = 8;
-        if (requireNumber(0, v)) {
-            lv_obj_set_style_arc_width(obj, std::max(1, v), LV_PART_MAIN);
-            lv_obj_set_style_arc_width(obj, std::max(1, v), LV_PART_INDICATOR);
-        }
-    } else if (m == "arc_rounded") {
-        const bool rounded = call.args.empty() || call.args[0].boolValue;
-        lv_obj_set_style_arc_rounded(obj, rounded, LV_PART_INDICATOR);
-    } else if (m == "arc_opa") {
-        int32_t v = 255;
-        if (requireNumber(0, v)) lv_obj_set_style_arc_opa(obj, static_cast<lv_opa_t>(std::clamp(v, 0, 255)), LV_PART_INDICATOR);
-    } else if (m == "indicator_color") {
-        uint32_t argb = 0;
-        if (requireColor(0, argb)) {
-            lv_obj_set_style_bg_color(obj, argbToLvColor(argb), LV_PART_INDICATOR);
-            lv_obj_set_style_arc_color(obj, argbToLvColor(argb), LV_PART_INDICATOR);
-        }
-    } else if (m == "knob_color") {
-        uint32_t argb = 0;
-        if (requireColor(0, argb)) lv_obj_set_style_bg_color(obj, argbToLvColor(argb), LV_PART_KNOB);
-    } else if (m == "line_color") {
-        uint32_t argb = 0;
-        if (requireColor(0, argb)) lv_obj_set_style_line_color(obj, argbToLvColor(argb), LV_PART_MAIN);
-    } else if (m == "line_width") {
-        int32_t v = 2;
-        if (requireNumber(0, v)) lv_obj_set_style_line_width(obj, std::max(1, v), LV_PART_MAIN);
-    } else if (m == "line_rounded") {
-        const bool r = call.args.empty() || call.args[0].boolValue;
-        lv_obj_set_style_line_rounded(obj, r, LV_PART_MAIN);
-    } else if (m == "line_dash_width") {
-        int32_t v = 0;
-        if (requireNumber(0, v)) lv_obj_set_style_line_dash_width(obj, std::max(0, v), LV_PART_MAIN);
-    } else if (m == "line_dash_gap") {
-        int32_t v = 0;
-        if (requireNumber(0, v)) lv_obj_set_style_line_dash_gap(obj, std::max(0, v), LV_PART_MAIN);
-    } else if (m == "img_recolor") {
-        uint32_t argb = 0;
-        if (requireColor(0, argb)) {
-            lv_obj_set_style_image_recolor(obj, argbToLvColor(argb), LV_PART_MAIN);
-            lv_obj_set_style_image_recolor_opa(obj, LV_OPA_50, LV_PART_MAIN);
-        }
-    } else if (m == "img_recolor_opa") {
-        int32_t v = 255;
-        if (requireNumber(0, v)) lv_obj_set_style_image_recolor_opa(obj, static_cast<lv_opa_t>(std::clamp(v, 0, 255)), LV_PART_MAIN);
-    } else if (m == "img_opa") {
-        int32_t v = 255;
-        if (requireNumber(0, v)) lv_obj_set_style_image_opa(obj, static_cast<lv_opa_t>(std::clamp(v, 0, 255)), LV_PART_MAIN);
-    } else if (m == "anim_time") {
-        int32_t ms = 150;
-        if (requireNumber(0, ms)) {
-            lv_obj_set_style_anim_duration(obj, m_reducedMotion ? 0u : static_cast<uint32_t>(std::max(0, ms)), LV_PART_MAIN);
-        }
-    } else if (m == "clip_corner") {
-        const bool en = call.args.empty() || call.args[0].boolValue;
-        lv_obj_set_style_clip_corner(obj, en, LV_PART_MAIN);
-    } else if (m == "scrollable") {
-        const bool en = call.args.empty() || call.args[0].boolValue;
-        lv_obj_set_scrollable(obj, en);
-    } else if (m == "hidden") {
-        const bool en = call.args.empty() || call.args[0].boolValue;
-        lv_obj_set_hidden(obj, en);
-    } else if (m == "translate_x") {
-        int32_t v = 0;
-        if (requireNumber(0, v)) lv_obj_set_style_translate_x(obj, v, LV_PART_MAIN);
-    } else if (m == "translate_y") {
-        int32_t v = 0;
-        if (requireNumber(0, v)) lv_obj_set_style_translate_y(obj, v, LV_PART_MAIN);
-    } else if (m == "transform_scale") {
-        int32_t v = 256;
-        if (requireNumber(0, v)) lv_obj_set_style_transform_scale(obj, std::clamp(v, 16, 1024), LV_PART_MAIN);
-    } else if (m == "overlay" || m == "sheet") {
-        // Check `:slot` reference -> emit FYRE-TAG-003 if missing!
-        for (const ModifierArg& arg : call.args) {
-            if (arg.kind == ModifierArg::Kind::Slot) {
-                const FyreNode* slotChild = findTemplateSlotChild(node, arg.rawText, lookup);
-                if (slotChild == nullptr) {
-                    m_diagnostics.emit(
-                        DiagnosticSeverity::Warning,
-                        DiagnosticCategory::Tag,
-                        DiagCode::kTagSlotOrReserved,
-                        "Referenced template slot ':" + arg.rawText + "' was not found among direct children",
-                        summary);
-                } else {
-                    for (bridge::NodeId cid : slotChild->childIds) {
-                        (void)buildSubtreeIterative(lookup, cid, obj);
-                    }
-                }
-            }
-        }
-    }
+    applyModifiersToObject(node, obj, binding, lookup);
 }
 
 lv_obj_t* LvglReconciler::buildSubtreeIterative(
@@ -1361,30 +1732,35 @@ lv_obj_t* LvglReconciler::buildSubtreeIterative(
     struct BuildTask {
         bridge::NodeId nodeId = bridge::kInvalidNodeId;
         lv_obj_t* parent = nullptr;
+        uint32_t tileIndex = 0;
     };
 
     lv_obj_t* rootObj = nullptr;
+    std::vector<std::pair<bridge::NodeId, lv_obj_t*>> builtGrids;
     std::vector<BuildTask> stack;
-    stack.push_back(BuildTask{rootId, parentObj});
+    stack.push_back(BuildTask{rootId, parentObj, 0});
 
     while (!stack.empty()) {
         const BuildTask task = stack.back();
         stack.pop_back();
 
         const FyreNode* node = lookup(task.nodeId);
-        if (node == nullptr) {
-            continue;
-        }
-        if (node->kind == bridge::NodeKind::Text) {
+        if (node == nullptr || node->kind == bridge::NodeKind::Text) {
             continue;
         }
 
-        // Special handling for <TabView> children (<Tab title="...">)
+        // Special handling for <TabView> children (<Tab title="...">) and <TileView> children
         lv_obj_t* targetParent = task.parent;
         if (node->tagName == "Tab" && lv_obj_check_type(task.parent, &lv_tabview_class)) {
             const std::string tabTitle = std::string(
                 node->attribute("title").value_or(node->attribute("label").value_or("Tab")));
             targetParent = lv_tabview_add_tab(task.parent, tabTitle.c_str());
+        } else if (lv_obj_check_type(task.parent, &lv_tileview_class)) {
+            const uint8_t col = static_cast<uint8_t>(
+                SafeAttributes::parseInt(node->attribute("col"), static_cast<int32_t>(task.tileIndex), 0, 16));
+            const uint8_t row = static_cast<uint8_t>(
+                SafeAttributes::parseInt(node->attribute("row"), 0, 0, 16));
+            targetParent = lv_tileview_add_tile(task.parent, col, row, LV_DIR_ALL);
         }
 
         bool transparentWrapper = false;
@@ -1400,14 +1776,201 @@ lv_obj_t* LvglReconciler::buildSubtreeIterative(
             syncNodePropsAndStyles(*node, obj, lookup);
         }
 
-        // Avoid duplicating leaf text children or AsyncImage slot children
+        if (node->tagName == "Grid" && node->attribute("columns").has_value()) {
+            builtGrids.emplace_back(node->id, obj);
+        }
+
+        // Avoid duplicating pure leaf text children or AsyncImage slot children;
+        // Button/Link/NavigationLink/Badge recurse into children ONLY when real Element children exist!
         if (node->tagName == "AsyncImage" || node->tagName == "ContentUnavailableView"
-            || isLeafTextCarrier(node->tagName)) {
+            || isPureTextLeaf(node->tagName)) {
+            continue;
+        }
+        if (isButtonLikeCarrier(node->tagName) && !hasNonTemplateElementChildren(*node, lookup)) {
             continue;
         }
 
         for (size_t i = node->childIds.size(); i > 0; --i) {
-            stack.push_back(BuildTask{node->childIds[i - 1], obj});
+            stack.push_back(BuildTask{node->childIds[i - 1], obj, static_cast<uint32_t>(i - 1)});
+        }
+    }
+
+    // Apply grid cell positions once all Grid children are mounted
+    for (const auto& [gid, gridObj] : builtGrids) {
+        if (const FyreNode* gNode = lookup(gid)) {
+            syncGridChildrenLayout(*gNode, gridObj);
+        }
+    }
+
+    return rootObj;
+}
+
+lv_obj_t* LvglReconciler::renderAuxiliarySubtree(const bridge::SubtreeNode& root, lv_obj_t* targetParent) {
+    if (targetParent == nullptr || !lv_is_initialized()) {
+        return nullptr;
+    }
+
+    // Build a temporary flat lookup table for auxiliary subtree nodes (isolated from m_widgets!)
+    std::unordered_map<bridge::NodeId, FyreNode> tempNodes;
+    {
+        std::vector<const bridge::SubtreeNode*> scan{&root};
+        while (!scan.empty()) {
+            const bridge::SubtreeNode* cur = scan.back();
+            scan.pop_back();
+            FyreNode fn;
+            fn.id = cur->id;
+            fn.kind = cur->kind;
+            fn.tagName = cur->tagName;
+            fn.textValue = cur->textValue;
+            fn.attributes = cur->attributes;
+            fn.resolvedStyleStatements = cur->resolvedStyleStatements;
+            for (const auto& c : cur->children) {
+                fn.childIds.push_back(c.id);
+                scan.push_back(&c);
+            }
+            tempNodes.emplace(fn.id, std::move(fn));
+        }
+    }
+    const auto lookup = [&tempNodes](bridge::NodeId id) -> const FyreNode* {
+        const auto it = tempNodes.find(id);
+        return it != tempNodes.end() ? &it->second : nullptr;
+    };
+
+    struct AuxTask {
+        const bridge::SubtreeNode* src = nullptr;
+        lv_obj_t* parent = nullptr;
+    };
+    lv_obj_t* rootObj = nullptr;
+    std::vector<AuxTask> stack;
+    stack.push_back(AuxTask{&root, targetParent});
+
+    while (!stack.empty()) {
+        const AuxTask task = stack.back();
+        stack.pop_back();
+        const bridge::SubtreeNode* src = task.src;
+        if (src == nullptr || src->kind == bridge::NodeKind::Text) {
+            continue;
+        }
+        const FyreNode* fn = lookup(src->id);
+        if (fn == nullptr) continue;
+
+        lv_obj_t* obj = nullptr;
+        if (src->kind == bridge::NodeKind::Document || src->kind == bridge::NodeKind::DocumentFragment
+            || src->tagName == "vml" || src->tagName == "body") {
+            obj = lv_obj_create(task.parent);
+            lv_obj_set_layout(obj, LV_LAYOUT_FLEX);
+            lv_obj_set_flex_flow(obj, LV_FLEX_FLOW_COLUMN);
+            lv_obj_set_size(obj, lv_pct(100), LV_SIZE_CONTENT);
+            lv_obj_set_style_bg_opa(obj, LV_OPA_TRANSP, LV_PART_MAIN);
+            lv_obj_set_style_border_width(obj, 0, LV_PART_MAIN);
+            lv_obj_set_style_pad_all(obj, 0, LV_PART_MAIN);
+            lv_obj_set_style_pad_row(obj, 8, LV_PART_MAIN);
+            lv_obj_set_scrollable(obj, false);
+        } else if (const ViewBuilderFn* builder = m_registry.lookupView(src->tagName)) {
+            ViewBuildContext ctx{fn, task.parent, &m_diagnostics, false, m_darkMode};
+            obj = (*builder)(ctx);
+        } else {
+            obj = lv_obj_create(task.parent);
+            lv_obj_set_layout(obj, LV_LAYOUT_FLEX);
+            lv_obj_set_flex_flow(obj, LV_FLEX_FLOW_COLUMN);
+            lv_obj_set_size(obj, lv_pct(100), LV_SIZE_CONTENT);
+            lv_obj_set_style_bg_opa(obj, LV_OPA_TRANSP, LV_PART_MAIN);
+            lv_obj_set_style_border_width(obj, 0, LV_PART_MAIN);
+            lv_obj_set_style_pad_all(obj, 0, LV_PART_MAIN);
+            lv_obj_set_scrollable(obj, false);
+        }
+        if (obj == nullptr) continue;
+        if (rootObj == nullptr) rootObj = obj;
+
+        const std::string& tag = src->tagName;
+        if (const auto spAttr = fn->attribute("spacing"); spAttr.has_value()) {
+            const int32_t sp = static_cast<int32_t>(std::lround(
+                SafeAttributes::parseNonNegativeExtent(spAttr, 8.0)));
+            lv_obj_set_style_pad_row(obj, sp, LV_PART_MAIN);
+            lv_obj_set_style_pad_column(obj, sp, LV_PART_MAIN);
+        }
+
+        if (tag == "Label" || tag == "Text" || tag == "Heading" || tag == "Title") {
+            std::string text = collectSubtreeText(*src);
+            if (const auto ctxAttr = fn->attribute("context"); ctxAttr.has_value()) {
+                text = FyreLifecycleTemplateStore::resolveContextText(*ctxAttr, text, m_lifecycleCtx);
+            }
+            lv_label_set_text(obj, text.c_str());
+            if (tag == "Heading") {
+                const int32_t lvl = SafeAttributes::parseInt(fn->attribute("level"), 2, 1, 6);
+                const int32_t px = (lvl == 1) ? 28 : (lvl == 2) ? 22 : (lvl == 3) ? 18 : 16;
+                lv_obj_set_style_text_font(obj, FyreFontRegistry::builtInFontForSize(px), LV_PART_MAIN);
+            }
+        } else if (tag == "Button" || tag == "Link" || tag == "NavigationLink" || tag == "Badge") {
+            const std::string text = collectSubtreeText(*src);
+            if (!text.empty()) {
+                uint32_t rgb = 0xFFFFFF;
+                if (tag == "Button") {
+                    const auto v = fn->attribute("variant");
+                    if (v == "outlined") {
+                        lv_obj_set_style_bg_opa(obj, LV_OPA_TRANSP, LV_PART_MAIN);
+                        lv_obj_set_style_border_width(obj, 1, LV_PART_MAIN);
+                        lv_obj_set_style_border_color(obj, lv_color_hex(m_darkMode ? 0x38BDF8 : 0x0284C7), LV_PART_MAIN);
+                        rgb = m_darkMode ? 0xE2E8F0 : 0x0F172A;
+                    } else if (v == "tonal") {
+                        lv_obj_set_style_bg_color(obj, lv_color_hex(m_darkMode ? 0x1E3A5F : 0xDBEAFE), LV_PART_MAIN);
+                        rgb = m_darkMode ? 0xF8FAFC : 0x1E3A8A;
+                    }
+                } else if (tag == "Link") {
+                    rgb = m_darkMode ? 0x38BDF8 : 0x0369A1;
+                }
+                lv_obj_t* lbl = findOrCreateInnerLabel(obj, rgb);
+                lv_label_set_text(lbl, text.c_str());
+            }
+
+            const auto actAttr = fn->attribute("action");
+            const auto hrefAttr = fn->attribute("href").has_value() ? fn->attribute("href") : fn->attribute("destination");
+            if ((actAttr.has_value() && !actAttr->empty()) || (hrefAttr.has_value() && !hrefAttr->empty())) {
+                auto* aux = new AuxBinding{
+                    this,
+                    actAttr.has_value() ? std::string(*actAttr) : std::string{},
+                    hrefAttr.has_value() ? std::string(*hrefAttr) : std::string{},
+                };
+                lv_obj_add_event_cb(
+                    obj,
+                    [](lv_event_t* e) {
+                        auto* a = static_cast<AuxBinding*>(lv_event_get_user_data(e));
+                        if (a == nullptr || a->reconciler == nullptr) return;
+                        if (!a->action.empty() && a->reconciler->m_callbacks.onLifecycleAction) {
+                            a->reconciler->m_callbacks.onLifecycleAction(a->action);
+                        } else if (!a->href.empty() && a->reconciler->m_callbacks.onNavigateLink) {
+                            const auto safe = SafeAttributes::sanitizeUrl(
+                                a->href, false, true, &a->reconciler->m_diagnostics, "<AuxLink>");
+                            if (safe.has_value()) {
+                                a->reconciler->m_callbacks.onNavigateLink(*safe);
+                            }
+                        }
+                    },
+                    LV_EVENT_CLICKED,
+                    aux);
+                lv_obj_add_event_cb(
+                    obj,
+                    [](lv_event_t* e) {
+                        delete static_cast<AuxBinding*>(lv_event_get_user_data(e));
+                    },
+                    LV_EVENT_DELETE,
+                    aux);
+            }
+        } else if (tag == "Spinner") {
+            if (m_reducedMotion) {
+                lv_anim_delete(obj, nullptr);
+                lv_arc_set_angles(obj, 0, 120);
+            }
+        }
+
+        // Apply inline/resolved modifiers cleanly (binding == nullptr -> non-tracked auxiliary node)
+        applyModifiersToObject(*fn, obj, nullptr, lookup);
+
+        if (isPureTextLeaf(tag) || (isButtonLikeCarrier(tag) && !hasNonTemplateElementChildren(*fn, lookup))) {
+            continue;
+        }
+        for (size_t i = src->children.size(); i > 0; --i) {
+            stack.push_back(AuxTask{&src->children[i - 1], obj});
         }
     }
 
@@ -1432,7 +1995,7 @@ void LvglReconciler::applyScrollRequest(const CommitApplyResult::ScrollRequest& 
 void LvglReconciler::applyFocusTarget(std::optional<bridge::NodeId> target) {
     m_suppressFocusCallbacks = true;
     if (target.has_value()) {
-        if (lv_obj_t* obj = widgetForNode(*target)) {
+        if (lv_obj_t* obj = innerControlForNode(*target)) {
             if (m_focusGroup != nullptr) {
                 lv_group_focus_obj(obj);
             }
@@ -1463,18 +2026,28 @@ void LvglReconciler::reconcile(const FyreNodeStore& store, const CommitApplyResu
         if (store.rootId().has_value()) {
             (void)buildSubtreeIterative(lookup, *store.rootId(), m_container);
         }
+        syncKeyboardBindings(&store);
     } else {
-        // 1. Remove deleted LVGL objects (deleting root of removed subtree cleans children via LV_EVENT_DELETE)
-        for (bridge::NodeId rid : diff.removedNodes) {
-            if (const auto it = m_widgets.find(rid); it != m_widgets.end()) {
-                lv_obj_t* obj = it->second;
-                if (obj != nullptr) {
-                    lv_obj_delete(obj);
+        // 1. Remove deleted LVGL objects (suppress focus/control churn during removal!)
+        {
+            const bool prevFocus = m_suppressFocusCallbacks;
+            const bool prevCtrl = m_suppressControlCallbacks;
+            m_suppressFocusCallbacks = true;
+            m_suppressControlCallbacks = true;
+            for (bridge::NodeId rid : diff.removedNodes) {
+                if (const auto it = m_widgets.find(rid); it != m_widgets.end()) {
+                    lv_obj_t* obj = it->second;
+                    if (obj != nullptr) {
+                        lv_obj_delete(obj);
+                    }
                 }
             }
+            m_suppressFocusCallbacks = prevFocus;
+            m_suppressControlCallbacks = prevCtrl;
         }
 
-        // 2. Insert newly created subtrees
+        // 2. Insert newly created subtrees at their EXACT sibling index (`lv_obj_move_to_index`)!
+        std::vector<bridge::NodeId> touchedParents;
         for (bridge::NodeId iid : diff.insertedNodes) {
             if (m_widgets.find(iid) != m_widgets.end()) {
                 continue; // Already created as descendant of earlier inserted ancestor
@@ -1485,7 +2058,40 @@ void LvglReconciler::reconcile(const FyreNodeStore& store, const CommitApplyResu
                 ? m_container
                 : widgetForNode(node->parentId);
             if (parentObj != nullptr) {
-                (void)buildSubtreeIterative(lookup, iid, parentObj);
+                lv_obj_t* created = buildSubtreeIterative(lookup, iid, parentObj);
+                if (created != nullptr && node->parentId != bridge::kInvalidNodeId) {
+                    if (const FyreNode* parentNode = store.findNode(node->parentId)) {
+                        // Compute exact visual index among mounted direct children of parentObj
+                        int32_t visualIdx = 0;
+                        // Account for any unowned header label (e.g. GroupBox title at index 0)
+                        if (parentNode->tagName == "GroupBox" && lv_obj_get_child_count(parentObj) > 0) {
+                            lv_obj_t* c0 = lv_obj_get_child(parentObj, 0);
+                            if (c0 != created && lv_obj_check_type(c0, &lv_label_class) && lv_obj_get_user_data(c0) == nullptr) {
+                                ++visualIdx;
+                            }
+                        }
+                        for (bridge::NodeId sibId : parentNode->childIds) {
+                            if (sibId == iid) {
+                                break;
+                            }
+                            if (lv_obj_t* sibObj = widgetForNode(sibId);
+                                sibObj != nullptr && lv_obj_get_parent(sibObj) == parentObj) {
+                                ++visualIdx;
+                            }
+                        }
+                        if (lv_obj_get_parent(created) == parentObj) {
+                            lv_obj_move_to_index(created, visualIdx);
+                        }
+                        if (parentNode->tagName == "Grid" && parentNode->attribute("columns").has_value()) {
+                            touchedParents.push_back(parentNode->id);
+                        }
+                    }
+                }
+            }
+        }
+        for (bridge::NodeId pid : touchedParents) {
+            if (const FyreNode* pNode = store.findNode(pid)) {
+                syncGridChildrenLayout(*pNode, widgetForNode(pid));
             }
         }
 
@@ -1497,6 +2103,10 @@ void LvglReconciler::reconcile(const FyreNodeStore& store, const CommitApplyResu
                 syncNodePropsAndStyles(*node, obj, lookup);
             }
         }
+
+        if (!diff.insertedNodes.empty()) {
+            syncKeyboardBindings(&store);
+        }
     }
 
     if (diff.focusChanged) {
@@ -1505,6 +2115,28 @@ void LvglReconciler::reconcile(const FyreNodeStore& store, const CommitApplyResu
 
     for (const auto& scrollReq : diff.scrollRequests) {
         applyScrollRequest(scrollReq);
+    }
+}
+
+void LvglReconciler::syncAllMountedWidgets(const FyreNodeStore& store) {
+    if (m_container == nullptr || !lv_is_initialized()) {
+        return;
+    }
+    const auto lookup = [&store](bridge::NodeId id) -> const FyreNode* {
+        return store.findNode(id);
+    };
+    std::vector<bridge::NodeId> ids;
+    ids.reserve(m_widgets.size());
+    for (const auto& [nid, obj] : m_widgets) {
+        if (obj != nullptr) ids.push_back(nid);
+    }
+    for (bridge::NodeId nid : ids) {
+        const FyreNode* node = store.findNode(nid);
+        lv_obj_t* obj = widgetForNode(nid);
+        if (node != nullptr && obj != nullptr && node->kind == bridge::NodeKind::Element
+            && node->tagName != "vml" && node->tagName != "body") {
+            syncNodePropsAndStyles(*node, obj, lookup);
+        }
     }
 }
 
@@ -1524,7 +2156,15 @@ void LvglReconciler::renderSnapshot(const FyreNodeSnapshot& snapshot) {
     m_isFrozenSnapshot = prevFrozen;
 }
 
-void LvglReconciler::syncGeometry(const FyreNodeStore& store, bridge::GeometrySnapshot& geometry) {
+size_t LvglReconciler::pollAsyncMedia(const FyreNodeStore& store) {
+    (void)store;
+    return m_imageLoader.pollAsyncCompletions();
+}
+
+void LvglReconciler::syncGeometry(
+    const FyreNodeStore& store,
+    bridge::GeometrySnapshot& geometry,
+    double scaleFactor) {
     if (m_container == nullptr || !lv_is_initialized()) {
         return;
     }
@@ -1535,60 +2175,92 @@ void LvglReconciler::syncGeometry(const FyreNodeStore& store, bridge::GeometrySn
         geometry.updateViewport(bridge::ViewportMetrics{
             static_cast<double>(lv_display_get_horizontal_resolution(disp)),
             static_cast<double>(lv_display_get_vertical_resolution(disp)),
-            1.0,
+            scaleFactor,
             60.0,
         });
     }
 
+    // Traverse REAL LVGL object tree in true paint order (pre-order depth-first, child 0..N-1)!
     int64_t zOrder = 1;
-    for (const auto& [nid, obj] : m_widgets) {
-        if (obj == nullptr) continue;
-        lv_area_t coords{};
-        lv_obj_get_coords(obj, &coords);
-        const bool visible = !lv_obj_is_hidden(obj);
-        const bridge::Rect frame{
-            static_cast<double>(coords.x1),
-            static_cast<double>(coords.y1),
-            static_cast<double>(std::max<int32_t>(0, coords.x2 - coords.x1 + 1)),
-            static_cast<double>(std::max<int32_t>(0, coords.y2 - coords.y1 + 1)),
-        };
+    std::vector<lv_obj_t*> stack;
+    stack.push_back(m_container);
 
-        std::optional<bridge::ScrollMetrics> scroll;
-        if (lv_obj_is_scrollable(obj)) {
-            const int32_t sx = lv_obj_get_scroll_x(obj);
-            const int32_t sy = lv_obj_get_scroll_y(obj);
-            scroll = bridge::ScrollMetrics{
-                static_cast<double>(sx),
-                static_cast<double>(sy),
-                static_cast<double>(lv_obj_get_content_width(obj)),
-                static_cast<double>(lv_obj_get_content_height(obj)),
-                frame.width,
-                frame.height,
-            };
+    while (!stack.empty()) {
+        lv_obj_t* obj = stack.back();
+        stack.pop_back();
+        if (obj == nullptr || lv_obj_is_hidden(obj)) {
+            continue;
+        }
+        // Skip floating lifecycle/error overlays when publishing document geometry
+        if (obj != m_container && lv_obj_is_floating(obj)) {
+            continue;
         }
 
-        std::optional<std::string> text;
-        if (lv_obj_check_type(obj, &lv_label_class)) {
-            const char* t = lv_label_get_text(obj);
-            if (t != nullptr) text = std::string(t);
-        } else {
-            const std::string collected = store.collectTextContent(nid);
-            if (!collected.empty()) text = collected;
+        if (void* ud = lv_obj_get_user_data(obj); ud != nullptr) {
+            auto* b = static_cast<NodeBinding*>(ud);
+            if (b->reconciler == this && m_bindings.find(b->nodeId) != m_bindings.end()
+                && m_bindings[b->nodeId] == b) {
+                lv_area_t coords{};
+                lv_obj_get_coords(obj, &coords);
+                const bool visible = !lv_obj_is_hidden(obj);
+                const bridge::Rect frame{
+                    static_cast<double>(coords.x1),
+                    static_cast<double>(coords.y1),
+                    static_cast<double>(std::max<int32_t>(0, coords.x2 - coords.x1 + 1)),
+                    static_cast<double>(std::max<int32_t>(0, coords.y2 - coords.y1 + 1)),
+                };
+
+                std::optional<bridge::ScrollMetrics> scroll;
+                if (lv_obj_is_scrollable(obj)) {
+                    scroll = bridge::ScrollMetrics{
+                        static_cast<double>(lv_obj_get_scroll_x(obj)),
+                        static_cast<double>(lv_obj_get_scroll_y(obj)),
+                        static_cast<double>(lv_obj_get_content_width(obj)),
+                        static_cast<double>(lv_obj_get_content_height(obj)),
+                        frame.width,
+                        frame.height,
+                    };
+                }
+
+                std::optional<std::string> text;
+                if (lv_obj_check_type(obj, &lv_label_class)) {
+                    if (const char* t = lv_label_get_text(obj); t != nullptr) {
+                        text = std::string(t);
+                    }
+                } else {
+                    const std::string collected = store.collectTextContent(b->nodeId);
+                    if (!collected.empty()) text = collected;
+                }
+
+                geometry.updateNode(
+                    b->nodeId,
+                    frame,
+                    visible,
+                    zOrder++,
+                    scroll,
+                    text.has_value() ? std::optional<std::string_view>(*text) : std::nullopt);
+            }
         }
 
-        geometry.updateNode(
-            nid,
-            frame,
-            visible,
-            zOrder++,
-            scroll,
-            text.has_value() ? std::optional<std::string_view>(*text) : std::nullopt);
+        // Push children in reverse order so child 0 pops first (exact LVGL paint order!)
+        const uint32_t cnt = lv_obj_get_child_count(obj);
+        for (uint32_t i = cnt; i > 0; --i) {
+            stack.push_back(lv_obj_get_child(obj, static_cast<int32_t>(i - 1)));
+        }
     }
 }
 
 lv_obj_t* LvglReconciler::widgetForNode(bridge::NodeId nodeId) const {
     const auto it = m_widgets.find(nodeId);
     return it != m_widgets.end() ? it->second : nullptr;
+}
+
+lv_obj_t* LvglReconciler::innerControlForNode(bridge::NodeId nodeId) const {
+    if (const auto bit = m_bindings.find(nodeId); bit != m_bindings.end() && bit->second != nullptr
+        && bit->second->innerControl != nullptr) {
+        return bit->second->innerControl;
+    }
+    return widgetForNode(nodeId);
 }
 
 std::optional<AriaMetadata> LvglReconciler::ariaForNode(bridge::NodeId nodeId) const {

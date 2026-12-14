@@ -138,6 +138,19 @@ std::optional<DecodedImageBuffer> decodeBmp24Or32(
 FyreImageLoader::FyreImageLoader(uint32_t maxDimension)
     : m_maxDimension(maxDimension) {}
 
+FyreImageLoader::~FyreImageLoader() {
+    {
+        std::lock_guard<std::mutex> lock(m_workerMutex);
+        m_stopWorker = true;
+        m_pendingRequests.clear();
+        m_completedResults.clear();
+    }
+    m_workerCv.notify_all();
+    if (m_workerThread.joinable()) {
+        m_workerThread.join();
+    }
+}
+
 void FyreImageLoader::setFetcher(std::shared_ptr<FyreImageResourceFetcher> fetcher) {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_fetcher = std::move(fetcher);
@@ -223,10 +236,70 @@ std::optional<DecodedImageBuffer> FyreImageLoader::generateProcedural(std::strin
     return buf;
 }
 
-std::shared_ptr<const DecodedImageBuffer> FyreImageLoader::load(
+std::shared_ptr<const DecodedImageBuffer> FyreImageLoader::lookupCacheLocked(const std::string& key) {
+    if (const auto it = m_lruIndex.find(key); it != m_lruIndex.end()) {
+        m_lruList.splice(m_lruList.begin(), m_lruList, it->second);
+        return it->second->buffer;
+    }
+    return nullptr;
+}
+
+void FyreImageLoader::insertCacheLocked(
+    const std::string& key,
+    const std::shared_ptr<const DecodedImageBuffer>& buf) {
+    if (!buf) return;
+    if (m_lruIndex.find(key) == m_lruIndex.end()) {
+        if (m_lruList.size() >= kMaxCacheEntries) {
+            m_lruIndex.erase(m_lruList.back().key);
+            m_lruList.pop_back();
+        }
+        m_lruList.push_front(CacheItem{key, buf});
+        m_lruIndex.emplace(key, m_lruList.begin());
+    }
+}
+
+std::optional<DecodedImageBuffer> FyreImageLoader::decodeSlowSource(const std::string& key) {
+    if (key.starts_with("http://") || key.starts_with("https://")) {
+        std::shared_ptr<FyreImageResourceFetcher> fetcherCopy;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            fetcherCopy = m_fetcher;
+        }
+        if (fetcherCopy) {
+            const FetchedResource res = fetcherCopy->fetchImageData(key, kMaxDownloadBytes);
+            if (res.ok && !res.data.empty()) {
+                return decodeImageBytes(res.data.data(), res.data.size(), m_maxDimension);
+            }
+        }
+        return std::nullopt;
+    }
+
+    // Local asset path
+    std::string baseDir;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        baseDir = m_assetBaseDir;
+    }
+    std::filesystem::path p(key);
+    if (!p.is_absolute() && !baseDir.empty()) {
+        p = std::filesystem::path(baseDir) / p;
+    }
+    std::ifstream ifs(p, std::ios::binary);
+    if (ifs.is_open()) {
+        std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        if (!bytes.empty() && bytes.size() <= kMaxDownloadBytes) {
+            return decodeImageBytes(bytes.data(), bytes.size(), m_maxDimension);
+        }
+    }
+    return std::nullopt;
+}
+
+std::shared_ptr<const DecodedImageBuffer> FyreImageLoader::tryLoadInstant(
     std::string_view rawUrl,
+    bool& outIsInstant,
     FyreDiagnostics* diag,
     std::string_view nodeSummary) {
+    outIsInstant = true;
     const auto safeUrl = SafeAttributes::sanitizeUrl(rawUrl, true, true, diag, nodeSummary);
     if (!safeUrl.has_value()) {
         return nullptr;
@@ -235,14 +308,12 @@ std::shared_ptr<const DecodedImageBuffer> FyreImageLoader::load(
     const std::string key = *safeUrl;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (const auto it = m_lruIndex.find(key); it != m_lruIndex.end()) {
-            m_lruList.splice(m_lruList.begin(), m_lruList, it->second);
-            return it->second->buffer;
+        if (auto cached = lookupCacheLocked(key)) {
+            return cached;
         }
     }
 
     std::optional<DecodedImageBuffer> decoded;
-
     if (key.starts_with("fyre://")) {
         decoded = generateProcedural(key);
     } else if (key.starts_with("data:image/")) {
@@ -253,55 +324,134 @@ std::shared_ptr<const DecodedImageBuffer> FyreImageLoader::load(
                 decoded = decodeImageBytes(bytes->data(), bytes->size(), m_maxDimension);
             }
         }
-    } else if (key.starts_with("http://") || key.starts_with("https://")) {
-        std::shared_ptr<FyreImageResourceFetcher> fetcherCopy;
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            fetcherCopy = m_fetcher;
-        }
-        if (fetcherCopy) {
-            const FetchedResource res = fetcherCopy->fetchImageData(key, kMaxDownloadBytes);
-            if (res.ok && !res.data.empty()) {
-                decoded = decodeImageBytes(res.data.data(), res.data.size(), m_maxDimension);
-            }
-        }
     } else {
-        // Local asset path
-        std::string baseDir;
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            baseDir = m_assetBaseDir;
-        }
-        std::filesystem::path p(key);
-        if (!p.is_absolute() && !baseDir.empty()) {
-            p = std::filesystem::path(baseDir) / p;
-        }
-        std::ifstream ifs(p, std::ios::binary);
-        if (ifs.is_open()) {
-            std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-            if (!bytes.empty() && bytes.size() <= kMaxDownloadBytes) {
-                decoded = decodeImageBytes(bytes.data(), bytes.size(), m_maxDimension);
-            }
-        }
+        outIsInstant = false;
+        return nullptr;
     }
 
     if (!decoded.has_value()) {
         return nullptr;
     }
-
     auto shared = std::make_shared<const DecodedImageBuffer>(std::move(*decoded));
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (m_lruIndex.find(key) == m_lruIndex.end()) {
-            if (m_lruList.size() >= kMaxCacheEntries) {
-                m_lruIndex.erase(m_lruList.back().key);
-                m_lruList.pop_back();
-            }
-            m_lruList.push_front(CacheItem{key, shared});
-            m_lruIndex.emplace(key, m_lruList.begin());
-        }
+        insertCacheLocked(key, shared);
     }
     return shared;
+}
+
+std::shared_ptr<const DecodedImageBuffer> FyreImageLoader::load(
+    std::string_view rawUrl,
+    FyreDiagnostics* diag,
+    std::string_view nodeSummary) {
+    bool isInstant = false;
+    auto instant = tryLoadInstant(rawUrl, isInstant, diag, nodeSummary);
+    if (isInstant) {
+        return instant;
+    }
+
+    const auto safeUrl = SafeAttributes::sanitizeUrl(rawUrl, true, true, nullptr, nodeSummary);
+    if (!safeUrl.has_value()) {
+        return nullptr;
+    }
+    const std::string key = *safeUrl;
+    auto decoded = decodeSlowSource(key);
+    if (!decoded.has_value()) {
+        return nullptr;
+    }
+    auto shared = std::make_shared<const DecodedImageBuffer>(std::move(*decoded));
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        insertCacheLocked(key, shared);
+    }
+    return shared;
+}
+
+void FyreImageLoader::ensureWorkerStartedLocked() {
+    if (!m_workerStarted) {
+        m_workerStarted = true;
+        m_stopWorker = false;
+        m_workerThread = std::thread(&FyreImageLoader::workerLoop, this);
+    }
+}
+
+void FyreImageLoader::workerLoop() {
+    while (true) {
+        AsyncRequest req;
+        {
+            std::unique_lock<std::mutex> lock(m_workerMutex);
+            m_workerCv.wait(lock, [this] {
+                return m_stopWorker || !m_pendingRequests.empty();
+            });
+            if (m_stopWorker) {
+                return;
+            }
+            req = std::move(m_pendingRequests.front());
+            m_pendingRequests.pop_front();
+        }
+
+        std::shared_ptr<const DecodedImageBuffer> result;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            result = lookupCacheLocked(req.key);
+        }
+        if (!result) {
+            if (auto decoded = decodeSlowSource(req.key); decoded.has_value()) {
+                result = std::make_shared<const DecodedImageBuffer>(std::move(*decoded));
+                std::lock_guard<std::mutex> lock(m_mutex);
+                insertCacheLocked(req.key, result);
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(m_workerMutex);
+            if (!m_stopWorker && req.callback) {
+                m_completedResults.push_back(AsyncCompletion{std::move(result), std::move(req.callback)});
+            }
+        }
+    }
+}
+
+void FyreImageLoader::loadAsync(
+    std::string_view rawUrl,
+    AsyncLoadCallback onComplete,
+    FyreDiagnostics* diag,
+    std::string_view nodeSummary) {
+    bool isInstant = false;
+    auto instant = tryLoadInstant(rawUrl, isInstant, diag, nodeSummary);
+    if (isInstant) {
+        if (onComplete) {
+            onComplete(std::move(instant));
+        }
+        return;
+    }
+    const auto safeUrl = SafeAttributes::sanitizeUrl(rawUrl, true, true, nullptr, nodeSummary);
+    if (!safeUrl.has_value()) {
+        if (onComplete) {
+            onComplete(nullptr);
+        }
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(m_workerMutex);
+    ensureWorkerStartedLocked();
+    m_pendingRequests.push_back(AsyncRequest{*safeUrl, std::move(onComplete)});
+    m_workerCv.notify_one();
+}
+
+size_t FyreImageLoader::pollAsyncCompletions() {
+    std::deque<AsyncCompletion> ready;
+    {
+        std::lock_guard<std::mutex> lock(m_workerMutex);
+        ready.swap(m_completedResults);
+    }
+    const size_t count = ready.size();
+    for (auto& item : ready) {
+        if (item.callback) {
+            item.callback(std::move(item.buffer));
+        }
+    }
+    return count;
 }
 
 void FyreImageLoader::clearCache() {

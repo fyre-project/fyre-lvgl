@@ -19,11 +19,10 @@ FyreTabSession::FyreTabSession(FyreEngine& engine, bridge::TabId tabId)
     ReconcilerCallbacks cbs;
     cbs.onInputEvent = [this](const bridge::InputEvent& ev) {
         if (ev.tag == bridge::InputEvent::Tag::Activate) {
-            // Check for zero-JS lifecycle button action or navigation link href
             if (const FyreNode* node = m_store.findNode(ev.nodeId)) {
                 if (const auto act = node->attribute("action"); act.has_value()
-                    && (*act == "retry" || *act == "reload" || *act == "back")) {
-                    triggerLifecycleAction(*act);
+                    && (*act == "retry" || *act == "reload" || *act == "back" || *act == "dismiss")) {
+                    triggerLifecycleAction(*act, true);
                     return;
                 }
                 if (node->tagName == "NavigationLink" || node->tagName == "Link") {
@@ -31,7 +30,22 @@ FyreTabSession::FyreTabSession(FyreEngine& engine, bridge::TabId tabId)
                         ? node->attribute("href")
                         : node->attribute("destination");
                     if (href.has_value() && !href->empty()) {
-                        navigate(*href);
+                        const std::string summary = "<" + node->tagName + "#" + std::to_string(node->id) + ">";
+                        const auto safe = SafeAttributes::sanitizeUrl(
+                            *href, /*allowDataUri=*/false, /*allowRelative=*/true, &m_engine.diagnostics(), summary);
+                        if (!safe.has_value()) {
+                            return; // Blocked! FYRE-ATTR-001 emitted.
+                        }
+                        const auto pres = node->attribute("presentation");
+                        if (pres == "sheet") {
+                            presentSheet(resolveNavigationUrl(*safe), std::string(node->attribute("title").value_or("Sheet")));
+                            return;
+                        }
+                        if (pres == "fullScreenCover" || pres == "full-screen-cover") {
+                            presentFullScreenCover(resolveNavigationUrl(*safe), std::string(node->attribute("title").value_or("Full Screen Cover")));
+                            return;
+                        }
+                        navigate(*safe);
                         return;
                     }
                 }
@@ -40,24 +54,51 @@ FyreTabSession::FyreTabSession(FyreEngine& engine, bridge::TabId tabId)
         dispatchInputGuarded(ev, ev.nodeId);
     };
     cbs.onLifecycleAction = [this](std::string_view action) {
-        triggerLifecycleAction(action);
+        triggerLifecycleAction(action, true);
     };
     cbs.onNavigateLink = [this](std::string_view href) {
-        navigate(href);
+        const auto safe = SafeAttributes::sanitizeUrl(href, false, true, &m_engine.diagnostics(), "<Link>");
+        if (safe.has_value()) {
+            navigate(*safe);
+        }
     };
     m_reconciler.setCallbacks(std::move(cbs));
     m_reconciler.setReducedMotion(m_engine.preferences().reducedMotion);
+    m_reconciler.setDarkMode(m_engine.preferences().colorScheme != bridge::ColorScheme::Light);
 }
 
 FyreTabSession::~FyreTabSession() {
     cancelAllPendingDialogs();
-    dismissDialogWidget();
+    dismissDialogWidget(false);
+    dismissModalWidgets(false);
+    clearErrorBannerWidget();
     clearLifecycleOverlay();
     m_reconciler.unmount();
 }
 
+void FyreTabSession::setOnNavigationCallback(std::function<void(const bridge::NavigationEvent&)> cb) {
+    m_onNavigationCb = std::move(cb);
+}
+
+void FyreTabSession::setDarkMode(bool darkMode) {
+    m_reconciler.setDarkMode(darkMode);
+    if (m_mountContainer != nullptr) {
+        m_reconciler.syncAllMountedWidgets(m_store);
+        if (m_activeLifecycleTemplate.has_value()) {
+            renderLifecycleOverlayOnLvgl();
+        }
+        if (m_errorBanner.visible) {
+            renderErrorBannerOnLvgl();
+        }
+        if (m_navigation.activeSheet().has_value() || m_navigation.activeFullScreenCover().has_value()) {
+            presentModalsOnLvgl();
+        }
+    }
+}
+
 void FyreTabSession::mount(lv_obj_t* container, lv_group_t* focusGroup) {
     m_mountContainer = container;
+    m_focusGroup = focusGroup;
     m_reconciler.mount(container, focusGroup);
     if (m_frozenSnapshot.has_value()) {
         m_reconciler.renderSnapshot(*m_frozenSnapshot);
@@ -67,17 +108,45 @@ void FyreTabSession::mount(lv_obj_t* container, lv_group_t* focusGroup) {
         resetDiff.documentReset = true;
         m_reconciler.reconcile(m_store, resetDiff);
     }
+    syncGeometry();
+    if (m_activeLifecycleTemplate.has_value()) {
+        renderLifecycleOverlayOnLvgl();
+    }
+    if (m_errorBanner.visible && !m_showingLifecycleReplace) {
+        renderErrorBannerOnLvgl();
+    }
+    presentModalsOnLvgl();
     presentActiveDialogOnLvgl();
 }
 
 void FyreTabSession::unmount() {
-    dismissDialogWidget();
+    dismissDialogWidget(false);
+    dismissModalWidgets(false);
+    clearErrorBannerWidget();
     clearLifecycleOverlay();
     m_reconciler.unmount();
     m_mountContainer = nullptr;
+    m_focusGroup = nullptr;
+}
+
+std::string FyreTabSession::resolveNavigationUrl(std::string_view url) const {
+    if (url.starts_with("/")) {
+        const std::string origin = (m_navigation.currentEntry() != nullptr && !m_navigation.currentEntry()->url.empty())
+            ? normalizeOrigin(m_navigation.currentEntry()->url)
+            : std::string("https://fyre.local");
+        return origin + std::string(url);
+    }
+    return std::string(url);
 }
 
 void FyreTabSession::navigate(std::string_view url) {
+    const auto safe = SafeAttributes::sanitizeUrl(
+        url, /*allowDataUri=*/false, /*allowRelative=*/true, &m_engine.diagnostics(), "navigate()");
+    if (!safe.has_value()) {
+        return;
+    }
+    const std::string resolved = resolveNavigationUrl(*safe);
+
     // Capture frozen snapshot of outgoing tree before pushing new navigation entry (`SPEC.md` §9.1)
     if (const HistoryEntry* cur = m_navigation.currentEntry(); cur != nullptr && m_store.rootId().has_value()) {
         m_navigation.captureFrozenSnapshot(
@@ -85,11 +154,13 @@ void FyreTabSession::navigate(std::string_view url) {
             m_store.createSnapshot(cur->url, cur->title));
     }
     m_errorBanner.visible = false;
-    m_engine.host().navigate(m_tabId, url);
+    clearErrorBannerWidget();
+    m_engine.host().navigate(m_tabId, resolved);
 }
 
 void FyreTabSession::reload() {
     m_errorBanner.visible = false;
+    clearErrorBannerWidget();
     m_engine.host().reload(m_tabId);
 }
 
@@ -112,6 +183,52 @@ void FyreTabSession::goHistory(int64_t delta) {
 void FyreTabSession::popToRoot() {
     if (const auto delta = m_navigation.popToRootDelta(); delta.has_value()) {
         m_engine.host().goHistory(m_tabId, *delta);
+    }
+}
+
+void FyreTabSession::presentSheet(std::string url, std::string title) {
+    bridge::NavigationEvent ev;
+    ev.tabId = m_tabId;
+    ev.kind = bridge::NavigationKind::Committed;
+    ev.url = std::move(url);
+    ev.title = std::move(title);
+    ev.entryIndex = m_navigation.currentIndex() + 1;
+    ev.entryKey = "sheet-" + std::to_string(ev.entryIndex);
+    ev.presentationHint = bridge::PresentationHint::Sheet;
+    m_navigation.applyNavigationEvent(ev);
+    presentModalsOnLvgl();
+}
+
+void FyreTabSession::presentFullScreenCover(std::string url, std::string title) {
+    bridge::NavigationEvent ev;
+    ev.tabId = m_tabId;
+    ev.kind = bridge::NavigationKind::Committed;
+    ev.url = std::move(url);
+    ev.title = std::move(title);
+    ev.entryIndex = m_navigation.currentIndex() + 1;
+    ev.entryKey = "cover-" + std::to_string(ev.entryIndex);
+    ev.presentationHint = bridge::PresentationHint::FullScreenCover;
+    m_navigation.applyNavigationEvent(ev);
+    presentModalsOnLvgl();
+}
+
+void FyreTabSession::dismissSheet(bool async) {
+    m_navigation.dismissSheet();
+    if (m_sheetModalObj != nullptr && lv_is_initialized()) {
+        lv_obj_t* target = m_sheetModalObj;
+        m_sheetModalObj = nullptr;
+        if (async) lv_obj_delete_async(target);
+        else lv_obj_delete(target);
+    }
+}
+
+void FyreTabSession::dismissFullScreenCover(bool async) {
+    m_navigation.dismissFullScreenCover();
+    if (m_coverModalObj != nullptr && lv_is_initialized()) {
+        lv_obj_t* target = m_coverModalObj;
+        m_coverModalObj = nullptr;
+        if (async) lv_obj_delete_async(target);
+        else lv_obj_delete(target);
     }
 }
 
@@ -219,12 +336,13 @@ bool FyreTabSession::mutateBoundAttribute(
 bool FyreTabSession::respondToDialog(
     uint64_t requestId,
     bool accepted,
-    std::optional<std::string> text) {
+    std::optional<std::string> text,
+    bool asyncWidgetClose) {
     if (m_pendingDialogs.empty() || m_pendingDialogs.front().id != requestId) {
         return false;
     }
     m_pendingDialogs.pop_front();
-    dismissDialogWidget();
+    dismissDialogWidget(asyncWidgetClose);
     m_engine.host().respondDialog(requestId, bridge::DialogResponse{accepted, std::move(text)});
     presentActiveDialogOnLvgl();
     return true;
@@ -236,38 +354,48 @@ void FyreTabSession::cancelAllPendingDialogs() {
         m_pendingDialogs.pop_front();
         m_engine.host().respondDialog(reqId, bridge::DialogResponse{false, std::nullopt});
     }
-    dismissDialogWidget();
+    dismissDialogWidget(false);
 }
 
-void FyreTabSession::dismissErrorBanner() {
+void FyreTabSession::dismissErrorBanner(bool async) {
     m_errorBanner.visible = false;
-    clearLifecycleOverlay();
+    clearErrorBannerWidget(async);
+    clearLifecycleOverlay(async);
 }
 
-void FyreTabSession::retryLastFailure() {
+void FyreTabSession::retryLastFailure(bool async) {
     if (!m_lastFailedUrl.empty()) {
         const std::string target = m_lastFailedUrl;
         m_errorBanner.visible = false;
-        clearLifecycleOverlay();
+        clearErrorBannerWidget(async);
+        clearLifecycleOverlay(async);
         navigate(target);
     } else {
+        m_errorBanner.visible = false;
+        clearErrorBannerWidget(async);
+        clearLifecycleOverlay(async);
         reload();
     }
 }
 
-void FyreTabSession::triggerLifecycleAction(std::string_view action) {
+void FyreTabSession::triggerLifecycleAction(std::string_view action, bool async) {
     if (action == "retry") {
-        retryLastFailure();
+        retryLastFailure(async);
     } else if (action == "reload") {
         m_errorBanner.visible = false;
-        clearLifecycleOverlay();
+        m_lastFailedUrl.clear();
+        clearErrorBannerWidget(async);
+        clearLifecycleOverlay(async);
         reload();
-    } else if (action == "back") {
+    } else if (action == "back" || action == "dismiss") {
         if (hasRenderedBody() && (m_activeLifecycleTemplate.has_value() || m_errorBanner.visible)) {
             // Dismiss uncommitted failure cover over intact live <body> (`SPEC.md` §9.4)
             m_errorBanner.visible = false;
-            clearLifecycleOverlay();
-        } else if (m_navigation.canGoBack()) {
+            m_lastFailedUrl.clear();
+            clearErrorBannerWidget(async);
+            clearLifecycleOverlay(async);
+            m_connectionState = bridge::ConnectionState::connected();
+        } else if (action == "back" && m_navigation.canGoBack()) {
             goBack();
         }
     }
@@ -285,12 +413,20 @@ void FyreTabSession::setFrozenSnapshotPreview(std::optional<FyreNodeSnapshot> sn
             diff.documentReset = true;
             m_reconciler.reconcile(m_store, diff);
         }
+        syncGeometry();
     }
 }
 
 void FyreTabSession::syncGeometry() {
-    m_reconciler.syncGeometry(m_store, m_engine.host().geometrySnapshot(m_tabId));
+    if (m_mountContainer == nullptr) {
+        return;
+    }
+    m_reconciler.syncGeometry(m_store, m_engine.host().geometrySnapshot(m_tabId), m_scaleFactor);
     m_engine.host().notifyLayoutUpdated(m_tabId);
+}
+
+size_t FyreTabSession::pollAsyncMedia() {
+    return m_reconciler.pollAsyncMedia(m_store);
 }
 
 void FyreTabSession::handleMemoryPressure(uint8_t level) {
@@ -330,11 +466,17 @@ void FyreTabSession::handleRenderCommit(const bridge::RenderCommit& commit) {
     if (res.documentReset) {
         m_connectionState = bridge::ConnectionState::connected();
         m_errorBanner.visible = false;
+        m_lastFailedUrl.clear();
+        clearErrorBannerWidget();
         clearLifecycleOverlay();
     }
     m_reconciler.setReducedMotion(m_engine.preferences().reducedMotion);
+    m_reconciler.setDarkMode(m_engine.preferences().colorScheme != bridge::ColorScheme::Light);
     if (!m_frozenSnapshot.has_value()) {
         m_reconciler.reconcile(m_store, res);
+        if (m_mountContainer != nullptr) {
+            syncGeometry();
+        }
     }
 }
 
@@ -342,6 +484,12 @@ void FyreTabSession::handleNavigation(const bridge::NavigationEvent& event) {
     m_navigation.applyNavigationEvent(event);
     m_connectionState = bridge::ConnectionState::connected();
     m_errorBanner.visible = false;
+    m_lastFailedUrl.clear();
+    clearErrorBannerWidget();
+    presentModalsOnLvgl();
+    if (m_onNavigationCb) {
+        m_onNavigationCb(event);
+    }
 }
 
 void FyreTabSession::handleDialogRequest(const bridge::DialogRequest& request) {
@@ -377,6 +525,9 @@ void FyreTabSession::handleNavigationFailure(const bridge::NavigationFailure& fa
     updateLifecycleOverlay(
         failure.isOffline ? bridge::LifecycleTemplateKind::Disconnected
                           : bridge::LifecycleTemplateKind::Error);
+    if (m_errorBanner.visible && !m_showingLifecycleReplace) {
+        renderErrorBannerOnLvgl();
+    }
 }
 
 void FyreTabSession::handleConnectionState(const bridge::ConnectionState& state) {
@@ -389,9 +540,12 @@ void FyreTabSession::handleConnectionState(const bridge::ConnectionState& state)
         updateLifecycleOverlay(bridge::LifecycleTemplateKind::Connecting);
         break;
     case bridge::ConnectionStateKind::Connected:
+        m_errorBanner.visible = false;
+        clearErrorBannerWidget();
         clearLifecycleOverlay();
         break;
     case bridge::ConnectionStateKind::Disconnected:
+        m_lastFailedUrl.clear();
         m_reconciler.setLifecycleContext(LifecycleContextValues{
             state.reason.value_or("Disconnected"),
             std::nullopt,
@@ -406,16 +560,33 @@ void FyreTabSession::handleConnectionState(const bridge::ConnectionState& state)
 }
 
 void FyreTabSession::presentActiveDialogOnLvgl() {
-    dismissDialogWidget();
+    dismissDialogWidget(false);
     if (m_pendingDialogs.empty() || m_mountContainer == nullptr || !lv_is_initialized()) {
         return;
     }
     const bridge::DialogRequest& req = m_pendingDialogs.front();
-    lv_obj_t* mbox = lv_msgbox_create(lv_layer_top());
+    // Pass nullptr so LVGL creates a real modal backdrop blocking background clicks!
+    lv_obj_t* mbox = lv_msgbox_create(nullptr);
+    lv_obj_set_width(mbox, 420);
     const char* title = (req.kind == bridge::DialogKind::Alert) ? "Alert"
         : (req.kind == bridge::DialogKind::Confirm) ? "Confirm" : "Prompt";
     lv_msgbox_add_title(mbox, title);
     lv_msgbox_add_text(mbox, req.message.c_str());
+
+    if (req.kind == bridge::DialogKind::Prompt) {
+        lv_obj_t* content = lv_msgbox_get_content(mbox);
+        lv_obj_t* ta = lv_textarea_create(content);
+        lv_textarea_set_one_line(ta, true);
+        lv_obj_set_width(ta, lv_pct(100));
+        lv_textarea_set_text(ta, req.defaultText.c_str());
+        lv_textarea_set_placeholder_text(ta, "Enter value...");
+        if (m_focusGroup != nullptr) {
+            lv_group_add_obj(m_focusGroup, ta);
+            lv_group_focus_obj(ta);
+        }
+        m_dialogPromptInput = ta;
+    }
+
     lv_obj_t* okBtn = lv_msgbox_add_footer_button(mbox, "OK");
     if (req.kind != bridge::DialogKind::Alert) {
         lv_obj_t* cancelBtn = lv_msgbox_add_footer_button(mbox, "Cancel");
@@ -424,7 +595,7 @@ void FyreTabSession::presentActiveDialogOnLvgl() {
             [](lv_event_t* e) {
                 auto* self = static_cast<FyreTabSession*>(lv_event_get_user_data(e));
                 if (self != nullptr && !self->m_pendingDialogs.empty()) {
-                    self->respondToDialog(self->m_pendingDialogs.front().id, false, std::nullopt);
+                    self->respondToDialog(self->m_pendingDialogs.front().id, false, std::nullopt, true);
                 }
             },
             LV_EVENT_CLICKED,
@@ -435,13 +606,17 @@ void FyreTabSession::presentActiveDialogOnLvgl() {
         [](lv_event_t* e) {
             auto* self = static_cast<FyreTabSession*>(lv_event_get_user_data(e));
             if (self != nullptr && !self->m_pendingDialogs.empty()) {
-                const auto& front = self->m_pendingDialogs.front();
-                self->respondToDialog(
-                    front.id,
-                    true,
-                    front.kind == bridge::DialogKind::Prompt
-                        ? std::optional<std::string>(front.defaultText)
-                        : std::nullopt);
+                const auto front = self->m_pendingDialogs.front();
+                std::optional<std::string> promptText;
+                if (front.kind == bridge::DialogKind::Prompt) {
+                    if (self->m_dialogPromptInput != nullptr) {
+                        const char* txt = lv_textarea_get_text(self->m_dialogPromptInput);
+                        promptText = txt != nullptr ? std::string(txt) : std::string{};
+                    } else {
+                        promptText = front.defaultText;
+                    }
+                }
+                self->respondToDialog(front.id, true, std::move(promptText), true);
             }
         },
         LV_EVENT_CLICKED,
@@ -449,11 +624,198 @@ void FyreTabSession::presentActiveDialogOnLvgl() {
     m_dialogObj = mbox;
 }
 
-void FyreTabSession::dismissDialogWidget() {
+void FyreTabSession::dismissDialogWidget(bool async) {
+    m_dialogPromptInput = nullptr;
     if (m_dialogObj != nullptr && lv_is_initialized()) {
-        lv_msgbox_close(m_dialogObj);
+        lv_obj_t* target = m_dialogObj;
+        m_dialogObj = nullptr;
+        if (async) {
+            lv_msgbox_close_async(target);
+        } else {
+            lv_msgbox_close(target);
+        }
+    } else {
+        m_dialogObj = nullptr;
     }
-    m_dialogObj = nullptr;
+}
+
+void FyreTabSession::presentModalsOnLvgl() {
+    if (m_mountContainer == nullptr || !lv_is_initialized()) {
+        return;
+    }
+    const bool dark = m_reconciler.isDarkMode();
+
+    // 1. Sheet presentation on lv_layer_top()
+    if (const auto& sheet = m_navigation.activeSheet(); sheet.has_value()) {
+        if (m_sheetModalObj != nullptr) {
+            lv_obj_delete(m_sheetModalObj);
+            m_sheetModalObj = nullptr;
+        }
+        lv_obj_t* backdrop = lv_obj_create(lv_layer_top());
+        lv_obj_set_size(backdrop, lv_pct(100), lv_pct(100));
+        lv_obj_set_pos(backdrop, 0, 0);
+        lv_obj_set_style_bg_color(backdrop, lv_color_hex(0x020617), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(backdrop, LV_OPA_60, LV_PART_MAIN);
+        lv_obj_set_style_border_width(backdrop, 0, LV_PART_MAIN);
+        lv_obj_set_style_radius(backdrop, 0, LV_PART_MAIN);
+        lv_obj_set_layout(backdrop, LV_LAYOUT_FLEX);
+        lv_obj_set_flex_flow(backdrop, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_flex_align(backdrop, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_all(backdrop, 24, LV_PART_MAIN);
+        lv_obj_set_clickable(backdrop, true);
+        lv_obj_set_scrollable(backdrop, false);
+
+        lv_obj_t* card = lv_obj_create(backdrop);
+        lv_obj_set_size(card, lv_pct(78), lv_pct(68));
+        lv_obj_set_style_max_width(card, 640, LV_PART_MAIN);
+        lv_obj_set_layout(card, LV_LAYOUT_FLEX);
+        lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_style_bg_color(card, lv_color_hex(dark ? 0x161F30 : 0xFFFFFF), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(card, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_border_width(card, 2, LV_PART_MAIN);
+        lv_obj_set_style_border_color(card, lv_color_hex(dark ? 0x38BDF8 : 0x0284C7), LV_PART_MAIN);
+        lv_obj_set_style_radius(card, 16, LV_PART_MAIN);
+        lv_obj_set_style_pad_all(card, 18, LV_PART_MAIN);
+        lv_obj_set_style_pad_row(card, 12, LV_PART_MAIN);
+
+        lv_obj_t* hdr = lv_obj_create(card);
+        lv_obj_set_size(hdr, lv_pct(100), LV_SIZE_CONTENT);
+        lv_obj_set_layout(hdr, LV_LAYOUT_FLEX);
+        lv_obj_set_flex_flow(hdr, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(hdr, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_bg_opa(hdr, LV_OPA_TRANSP, LV_PART_MAIN);
+        lv_obj_set_style_border_width(hdr, 0, LV_PART_MAIN);
+        lv_obj_set_style_pad_all(hdr, 0, LV_PART_MAIN);
+        lv_obj_set_scrollable(hdr, false);
+
+        lv_obj_t* titleLbl = lv_label_create(hdr);
+        lv_label_set_text(titleLbl, "Sheet Presentation");
+        lv_obj_set_style_text_font(titleLbl, &lv_font_montserrat_20, LV_PART_MAIN);
+        lv_obj_set_style_text_color(titleLbl, lv_color_hex(dark ? 0xF8FAFC : 0x0F172A), LV_PART_MAIN);
+
+        lv_obj_t* closeBtn = lv_button_create(hdr);
+        lv_obj_set_style_bg_color(closeBtn, lv_color_hex(0x2563EB), LV_PART_MAIN);
+        lv_obj_set_style_radius(closeBtn, 8, LV_PART_MAIN);
+        lv_obj_set_style_pad_hor(closeBtn, 12, LV_PART_MAIN);
+        lv_obj_set_style_pad_ver(closeBtn, 6, LV_PART_MAIN);
+        lv_obj_t* closeLbl = lv_label_create(closeBtn);
+        lv_label_set_text(closeLbl, "Close");
+        lv_obj_set_style_text_color(closeLbl, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
+        lv_obj_add_event_cb(
+            closeBtn,
+            [](lv_event_t* e) {
+                auto* self = static_cast<FyreTabSession*>(lv_event_get_user_data(e));
+                if (self != nullptr) self->dismissSheet(true);
+            },
+            LV_EVENT_CLICKED,
+            this);
+
+        lv_obj_t* urlLbl = lv_label_create(card);
+        const std::string bodyTxt = "Active Sheet Route: " + sheet->url
+            + "\n\nDistinct from FullScreenCover per SPEC.md §9.1. Underlying page stays alive behind the dimmed backdrop.";
+        lv_label_set_text(urlLbl, bodyTxt.c_str());
+        lv_label_set_long_mode(urlLbl, LV_LABEL_LONG_WRAP);
+        lv_obj_set_width(urlLbl, lv_pct(100));
+        lv_obj_set_style_text_color(urlLbl, lv_color_hex(dark ? 0xCBD5E1 : 0x334155), LV_PART_MAIN);
+
+        m_sheetModalObj = backdrop;
+    } else if (m_sheetModalObj != nullptr) {
+        lv_obj_delete(m_sheetModalObj);
+        m_sheetModalObj = nullptr;
+    }
+
+    // 2. FullScreenCover presentation on lv_layer_top()
+    if (const auto& cover = m_navigation.activeFullScreenCover(); cover.has_value()) {
+        if (m_coverModalObj != nullptr) {
+            lv_obj_delete(m_coverModalObj);
+            m_coverModalObj = nullptr;
+        }
+        lv_obj_t* coverObj = lv_obj_create(lv_layer_top());
+        lv_obj_set_size(coverObj, lv_pct(100), lv_pct(100));
+        lv_obj_set_pos(coverObj, 0, 0);
+        lv_obj_set_layout(coverObj, LV_LAYOUT_FLEX);
+        lv_obj_set_flex_flow(coverObj, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_style_bg_color(coverObj, lv_color_hex(dark ? 0x0B1120 : 0xF8FAFC), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(coverObj, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_border_width(coverObj, 0, LV_PART_MAIN);
+        lv_obj_set_style_radius(coverObj, 0, LV_PART_MAIN);
+        lv_obj_set_style_pad_all(coverObj, 24, LV_PART_MAIN);
+        lv_obj_set_style_pad_row(coverObj, 14, LV_PART_MAIN);
+        lv_obj_set_clickable(coverObj, true);
+
+        lv_obj_t* hdr = lv_obj_create(coverObj);
+        lv_obj_set_size(hdr, lv_pct(100), LV_SIZE_CONTENT);
+        lv_obj_set_layout(hdr, LV_LAYOUT_FLEX);
+        lv_obj_set_flex_flow(hdr, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(hdr, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_bg_opa(hdr, LV_OPA_TRANSP, LV_PART_MAIN);
+        lv_obj_set_style_border_width(hdr, 0, LV_PART_MAIN);
+        lv_obj_set_style_pad_all(hdr, 0, LV_PART_MAIN);
+        lv_obj_set_scrollable(hdr, false);
+
+        lv_obj_t* titleLbl = lv_label_create(hdr);
+        lv_label_set_text(titleLbl, "FullScreenCover Presentation");
+        lv_obj_set_style_text_font(titleLbl, &lv_font_montserrat_24, LV_PART_MAIN);
+        lv_obj_set_style_text_color(titleLbl, lv_color_hex(dark ? 0xF8FAFC : 0x0F172A), LV_PART_MAIN);
+
+        lv_obj_t* doneBtn = lv_button_create(hdr);
+        lv_obj_set_style_bg_color(doneBtn, lv_color_hex(0x0F766E), LV_PART_MAIN);
+        lv_obj_set_style_radius(doneBtn, 8, LV_PART_MAIN);
+        lv_obj_set_style_pad_hor(doneBtn, 14, LV_PART_MAIN);
+        lv_obj_set_style_pad_ver(doneBtn, 8, LV_PART_MAIN);
+        lv_obj_t* doneLbl = lv_label_create(doneBtn);
+        lv_label_set_text(doneLbl, "Done");
+        lv_obj_set_style_text_color(doneLbl, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
+        lv_obj_add_event_cb(
+            doneBtn,
+            [](lv_event_t* e) {
+                auto* self = static_cast<FyreTabSession*>(lv_event_get_user_data(e));
+                if (self != nullptr) self->dismissFullScreenCover(true);
+            },
+            LV_EVENT_CLICKED,
+            this);
+
+        lv_obj_t* infoCard = lv_obj_create(coverObj);
+        lv_obj_set_width(infoCard, lv_pct(100));
+        lv_obj_set_height(infoCard, LV_SIZE_CONTENT);
+        lv_obj_set_style_bg_color(infoCard, lv_color_hex(dark ? 0x161F30 : 0xFFFFFF), LV_PART_MAIN);
+        lv_obj_set_style_border_width(infoCard, 1, LV_PART_MAIN);
+        lv_obj_set_style_border_color(infoCard, lv_color_hex(dark ? 0x283548 : 0xCBD5E1), LV_PART_MAIN);
+        lv_obj_set_style_radius(infoCard, 12, LV_PART_MAIN);
+        lv_obj_set_style_pad_all(infoCard, 18, LV_PART_MAIN);
+
+        lv_obj_t* descLbl = lv_label_create(infoCard);
+        const std::string bodyTxt = "Active FullScreenCover Route: " + cover->url
+            + "\n\nOpaque full-screen modal cover mounted on lv_layer_top(). Click Done to return cleanly.";
+        lv_label_set_text(descLbl, bodyTxt.c_str());
+        lv_label_set_long_mode(descLbl, LV_LABEL_LONG_WRAP);
+        lv_obj_set_width(descLbl, lv_pct(100));
+        lv_obj_set_style_text_color(descLbl, lv_color_hex(dark ? 0xE2E8F0 : 0x1E293B), LV_PART_MAIN);
+
+        m_coverModalObj = coverObj;
+    } else if (m_coverModalObj != nullptr) {
+        lv_obj_delete(m_coverModalObj);
+        m_coverModalObj = nullptr;
+    }
+}
+
+void FyreTabSession::dismissModalWidgets(bool async) {
+    if (m_sheetModalObj != nullptr && lv_is_initialized()) {
+        lv_obj_t* target = m_sheetModalObj;
+        m_sheetModalObj = nullptr;
+        if (async) lv_obj_delete_async(target);
+        else lv_obj_delete(target);
+    } else {
+        m_sheetModalObj = nullptr;
+    }
+    if (m_coverModalObj != nullptr && lv_is_initialized()) {
+        lv_obj_t* target = m_coverModalObj;
+        m_coverModalObj = nullptr;
+        if (async) lv_obj_delete_async(target);
+        else lv_obj_delete(target);
+    } else {
+        m_coverModalObj = nullptr;
+    }
 }
 
 void FyreTabSession::updateLifecycleOverlay(bridge::LifecycleTemplateKind kind) {
@@ -468,14 +830,180 @@ void FyreTabSession::updateLifecycleOverlay(bridge::LifecycleTemplateKind kind) 
     // `replace` renders an opaque cover while keeping FyreNodeStore alive underneath (`SPEC.md` §9.4)
     m_showingLifecycleReplace = !hasRenderedBody()
         || (tmpl.presentation == bridge::LifecyclePresentation::Replace);
+
+    renderLifecycleOverlayOnLvgl();
 }
 
-void FyreTabSession::clearLifecycleOverlay() {
-    m_activeLifecycleTemplate.reset();
-    m_showingLifecycleReplace = false;
+void FyreTabSession::renderLifecycleOverlayOnLvgl() {
     if (m_lifecycleContainer != nullptr && lv_is_initialized()) {
         lv_obj_delete(m_lifecycleContainer);
         m_lifecycleContainer = nullptr;
+    }
+    if (!m_activeLifecycleTemplate.has_value() || m_mountContainer == nullptr || !lv_is_initialized()) {
+        return;
+    }
+
+    const bool dark = m_reconciler.isDarkMode();
+    const ResolvedLifecycleTemplate& tmpl = *m_activeLifecycleTemplate;
+
+    lv_obj_t* cover = lv_obj_create(m_mountContainer);
+    lv_obj_set_floating(cover, true);
+    lv_obj_set_size(cover, lv_pct(100), lv_pct(100));
+    lv_obj_align(cover, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_layout(cover, LV_LAYOUT_FLEX);
+    lv_obj_set_flex_flow(cover, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(cover, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_border_width(cover, 0, LV_PART_MAIN);
+    lv_obj_set_style_radius(cover, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(cover, 24, LV_PART_MAIN);
+    lv_obj_set_clickable(cover, true);
+    lv_obj_set_scrollable(cover, false);
+
+    if (m_showingLifecycleReplace) {
+        lv_obj_set_style_bg_color(cover, lv_color_hex(dark ? 0x0B1120 : 0xF1F5F9), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(cover, LV_OPA_COVER, LV_PART_MAIN);
+    } else {
+        lv_obj_set_style_bg_color(cover, lv_color_hex(0x020617), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(cover, LV_OPA_70, LV_PART_MAIN);
+    }
+
+    lv_obj_t* card = lv_obj_create(cover);
+    lv_obj_set_width(card, lv_pct(86));
+    lv_obj_set_style_max_width(card, 520, LV_PART_MAIN);
+    lv_obj_set_height(card, LV_SIZE_CONTENT);
+    lv_obj_set_layout(card, LV_LAYOUT_FLEX);
+    lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_bg_color(card, lv_color_hex(dark ? 0x161F30 : 0xFFFFFF), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(card, 2, LV_PART_MAIN);
+    const uint32_t accentBorder = (tmpl.kind == bridge::LifecycleTemplateKind::Error)
+        ? 0xEF4444u
+        : (tmpl.kind == bridge::LifecycleTemplateKind::Disconnected ? 0xF59E0Bu : 0x38BDF8u);
+    lv_obj_set_style_border_color(card, lv_color_hex(accentBorder), LV_PART_MAIN);
+    lv_obj_set_style_radius(card, 14, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(card, 18, LV_PART_MAIN);
+    lv_obj_set_style_pad_row(card, 10, LV_PART_MAIN);
+    lv_obj_set_scrollable(card, false);
+
+    // Tier & mode header pill so the active 4-tier lifecycle presentation is visually unmistakable
+    lv_obj_t* metaLbl = lv_label_create(card);
+    std::string meta = std::string("LIFECYCLE TIER ") + std::to_string(static_cast<int>(tmpl.tier))
+        + (m_showingLifecycleReplace ? "  |  REPLACE MODE" : "  |  OVERLAY MODE");
+    lv_label_set_text(metaLbl, meta.c_str());
+    lv_obj_set_style_text_font(metaLbl, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_set_style_text_color(metaLbl, lv_color_hex(accentBorder), LV_PART_MAIN);
+
+    if (tmpl.root.has_value()) {
+        (void)m_reconciler.renderAuxiliarySubtree(*tmpl.root, card);
+    } else {
+        lv_obj_t* fallbackLbl = lv_label_create(card);
+        lv_label_set_text(fallbackLbl, "Lifecycle screen active.");
+        lv_obj_set_style_text_color(fallbackLbl, lv_color_hex(dark ? 0xF8FAFC : 0x0F172A), LV_PART_MAIN);
+    }
+
+    lv_obj_move_foreground(cover);
+    m_lifecycleContainer = cover;
+}
+
+void FyreTabSession::clearLifecycleOverlay(bool async) {
+    m_activeLifecycleTemplate.reset();
+    m_showingLifecycleReplace = false;
+    if (m_lifecycleContainer != nullptr && lv_is_initialized()) {
+        lv_obj_t* target = m_lifecycleContainer;
+        m_lifecycleContainer = nullptr;
+        if (async) {
+            lv_obj_set_hidden(target, true);
+            lv_obj_delete_async(target);
+        } else {
+            lv_obj_delete(target);
+        }
+    } else {
+        m_lifecycleContainer = nullptr;
+    }
+}
+
+void FyreTabSession::renderErrorBannerOnLvgl() {
+    clearErrorBannerWidget();
+    if (!m_errorBanner.visible || m_mountContainer == nullptr || !lv_is_initialized()) {
+        return;
+    }
+
+    lv_obj_t* banner = lv_obj_create(m_mountContainer);
+    lv_obj_set_floating(banner, true);
+    lv_obj_set_size(banner, lv_pct(96), LV_SIZE_CONTENT);
+    lv_obj_align(banner, LV_ALIGN_TOP_MID, 0, 10);
+    lv_obj_set_layout(banner, LV_LAYOUT_FLEX);
+    lv_obj_set_flex_flow(banner, LV_FLEX_FLOW_ROW_WRAP);
+    lv_obj_set_flex_align(banner, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_bg_color(banner, lv_color_hex(0x991B1B), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(banner, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(banner, 1, LV_PART_MAIN);
+    lv_obj_set_style_border_color(banner, lv_color_hex(0xF87171), LV_PART_MAIN);
+    lv_obj_set_style_radius(banner, 10, LV_PART_MAIN);
+    lv_obj_set_style_pad_hor(banner, 14, LV_PART_MAIN);
+    lv_obj_set_style_pad_ver(banner, 10, LV_PART_MAIN);
+    lv_obj_set_style_pad_column(banner, 10, LV_PART_MAIN);
+    lv_obj_set_scrollable(banner, false);
+
+    std::string msg = m_errorBanner.statusCode.has_value()
+        ? ("HTTP " + std::to_string(*m_errorBanner.statusCode) + " — " + m_errorBanner.message)
+        : m_errorBanner.message;
+    lv_obj_t* lbl = lv_label_create(banner);
+    lv_label_set_text(lbl, msg.c_str());
+    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_set_style_text_color(lbl, lv_color_hex(0xFEF2F2), LV_PART_MAIN);
+    lv_obj_set_flex_grow(lbl, 1);
+
+    lv_obj_t* retryBtn = lv_button_create(banner);
+    lv_obj_set_style_bg_color(retryBtn, lv_color_hex(0xDC2626), LV_PART_MAIN);
+    lv_obj_set_style_radius(retryBtn, 6, LV_PART_MAIN);
+    lv_obj_set_style_pad_hor(retryBtn, 10, LV_PART_MAIN);
+    lv_obj_set_style_pad_ver(retryBtn, 5, LV_PART_MAIN);
+    lv_obj_t* retryLbl = lv_label_create(retryBtn);
+    lv_label_set_text(retryLbl, "Retry");
+    lv_obj_set_style_text_color(retryLbl, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
+    lv_obj_add_event_cb(
+        retryBtn,
+        [](lv_event_t* e) {
+            auto* self = static_cast<FyreTabSession*>(lv_event_get_user_data(e));
+            if (self != nullptr) self->retryLastFailure(true);
+        },
+        LV_EVENT_CLICKED,
+        this);
+
+    lv_obj_t* dismissBtn = lv_button_create(banner);
+    lv_obj_set_style_bg_color(dismissBtn, lv_color_hex(0x7F1D1D), LV_PART_MAIN);
+    lv_obj_set_style_radius(dismissBtn, 6, LV_PART_MAIN);
+    lv_obj_set_style_pad_hor(dismissBtn, 10, LV_PART_MAIN);
+    lv_obj_set_style_pad_ver(dismissBtn, 5, LV_PART_MAIN);
+    lv_obj_t* dismissLbl = lv_label_create(dismissBtn);
+    lv_label_set_text(dismissLbl, "Dismiss");
+    lv_obj_set_style_text_color(dismissLbl, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
+    lv_obj_add_event_cb(
+        dismissBtn,
+        [](lv_event_t* e) {
+            auto* self = static_cast<FyreTabSession*>(lv_event_get_user_data(e));
+            if (self != nullptr) self->dismissErrorBanner(true);
+        },
+        LV_EVENT_CLICKED,
+        this);
+
+    lv_obj_move_foreground(banner);
+    m_errorBannerObj = banner;
+}
+
+void FyreTabSession::clearErrorBannerWidget(bool async) {
+    if (m_errorBannerObj != nullptr && lv_is_initialized()) {
+        lv_obj_t* target = m_errorBannerObj;
+        m_errorBannerObj = nullptr;
+        if (async) {
+            lv_obj_set_hidden(target, true);
+            lv_obj_delete_async(target);
+        } else {
+            lv_obj_delete(target);
+        }
+    } else {
+        m_errorBannerObj = nullptr;
     }
 }
 

@@ -60,6 +60,48 @@ lv_obj_t* makeFlexContainer(lv_obj_t* parent, lv_flex_flow_t flow, int32_t padRo
     return obj;
 }
 
+bool isRowParent(lv_obj_t* parent) {
+    if (parent == nullptr) return false;
+    const lv_flex_flow_t flow = lv_obj_get_style_flex_flow(parent, LV_PART_MAIN);
+    return flow == LV_FLEX_FLOW_ROW
+        || flow == LV_FLEX_FLOW_ROW_WRAP
+        || flow == LV_FLEX_FLOW_ROW_REVERSE
+        || flow == LV_FLEX_FLOW_ROW_WRAP_REVERSE;
+}
+
+struct RegistryThemeColors {
+    uint32_t cardBg;
+    uint32_t cardBorder;
+    uint32_t groupBg;
+    uint32_t groupBorder;
+    uint32_t itemBg;
+    uint32_t divider;
+    uint32_t textPrimary;
+    uint32_t textBody;
+    uint32_t modalBg;
+    uint32_t dialogBg;
+    uint32_t dialogBorder;
+};
+
+RegistryThemeColors themeColors(bool dark) noexcept {
+    if (dark) {
+        return {
+            0x161F30, 0x283548,
+            0x111827, 0x334155,
+            0x1E293B, 0x334155,
+            0xF8FAFC, 0xE2E8F0,
+            0x0F172A, 0x1E293B, 0x475569,
+        };
+    }
+    return {
+        0xFFFFFF, 0xCBD5E1,
+        0xF8FAFC, 0xCBD5E1,
+        0xF1F5F9, 0xCBD5E1,
+        0x0F172A, 0x1E293B,
+        0xFFFFFF, 0xFFFFFF, 0x94A3B8,
+    };
+}
+
 } // namespace
 
 FyreElementRegistry::FyreElementRegistry() {
@@ -98,22 +140,22 @@ void FyreElementRegistry::registerBuiltInElements() {
         (void)registerView(tag, std::move(spec), std::move(builder), nullptr);
     };
 
-    // Layout & Container Widgets (16)
+    // Layout & Container Widgets (17)
     add(makeSpec("VStack", {"spacing", "align", "style", "class"}, false, S::None, "group"),
         [](const ViewBuildContext& ctx) {
             lv_obj_t* obj = makeFlexContainer(ctx.parentObj, LV_FLEX_FLOW_COLUMN, 8, 8);
-            const lv_flex_flow_t parentFlow = lv_obj_get_style_flex_flow(ctx.parentObj, LV_PART_MAIN);
-            const bool parentIsRow = (parentFlow == LV_FLEX_FLOW_ROW
-                                      || parentFlow == LV_FLEX_FLOW_ROW_WRAP
-                                      || parentFlow == LV_FLEX_FLOW_ROW_REVERSE
-                                      || parentFlow == LV_FLEX_FLOW_ROW_WRAP_REVERSE);
-            lv_obj_set_width(obj, parentIsRow ? LV_SIZE_CONTENT : lv_pct(100));
+            lv_obj_set_width(obj, isRowParent(ctx.parentObj) ? LV_SIZE_CONTENT : lv_pct(100));
             return obj;
         });
 
     add(makeSpec("HStack", {"spacing", "align", "wrap", "style", "class"}, false, S::None, "group"),
         [](const ViewBuildContext& ctx) {
-            return makeFlexContainer(ctx.parentObj, LV_FLEX_FLOW_ROW, 8, 8);
+            const bool disableWrap = (ctx.node != nullptr && ctx.node->attribute("wrap") == "false");
+            const lv_flex_flow_t flow = disableWrap ? LV_FLEX_FLOW_ROW : LV_FLEX_FLOW_ROW_WRAP;
+            lv_obj_t* obj = makeFlexContainer(ctx.parentObj, flow, 8, 8);
+            lv_obj_set_flex_align(obj, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+            lv_obj_set_width(obj, isRowParent(ctx.parentObj) ? LV_SIZE_CONTENT : lv_pct(100));
+            return obj;
         });
 
     add(makeSpec("ZStack", {"align", "style", "class"}, false, S::None, "group"),
@@ -144,12 +186,13 @@ void FyreElementRegistry::registerBuiltInElements() {
 
     add(makeSpec("Card", {"title", "style", "class"}, false, S::None, "region"),
         [](const ViewBuildContext& ctx) {
+            const auto pal = themeColors(ctx.darkMode);
             lv_obj_t* obj = makeFlexContainer(ctx.parentObj, LV_FLEX_FLOW_COLUMN, 8, 8);
             lv_obj_set_width(obj, lv_pct(100));
-            lv_obj_set_style_bg_color(obj, lv_color_hex(0x161F30), LV_PART_MAIN);
+            lv_obj_set_style_bg_color(obj, lv_color_hex(pal.cardBg), LV_PART_MAIN);
             lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, LV_PART_MAIN);
             lv_obj_set_style_border_width(obj, 1, LV_PART_MAIN);
-            lv_obj_set_style_border_color(obj, lv_color_hex(0x283548), LV_PART_MAIN);
+            lv_obj_set_style_border_color(obj, lv_color_hex(pal.cardBorder), LV_PART_MAIN);
             lv_obj_set_style_radius(obj, 12, LV_PART_MAIN);
             lv_obj_set_style_pad_all(obj, 14, LV_PART_MAIN);
             return obj;
@@ -157,12 +200,13 @@ void FyreElementRegistry::registerBuiltInElements() {
 
     add(makeSpec("GroupBox", {"title", "style", "class"}, false, S::None, "group"),
         [](const ViewBuildContext& ctx) {
+            const auto pal = themeColors(ctx.darkMode);
             lv_obj_t* obj = makeFlexContainer(ctx.parentObj, LV_FLEX_FLOW_COLUMN, 8, 8);
             lv_obj_set_width(obj, lv_pct(100));
-            lv_obj_set_style_bg_color(obj, lv_color_hex(0x111827), LV_PART_MAIN);
+            lv_obj_set_style_bg_color(obj, lv_color_hex(pal.groupBg), LV_PART_MAIN);
             lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, LV_PART_MAIN);
             lv_obj_set_style_border_width(obj, 1, LV_PART_MAIN);
-            lv_obj_set_style_border_color(obj, lv_color_hex(0x334155), LV_PART_MAIN);
+            lv_obj_set_style_border_color(obj, lv_color_hex(pal.groupBorder), LV_PART_MAIN);
             lv_obj_set_style_radius(obj, 10, LV_PART_MAIN);
             lv_obj_set_style_pad_all(obj, 12, LV_PART_MAIN);
             return obj;
@@ -177,7 +221,7 @@ void FyreElementRegistry::registerBuiltInElements() {
 
     add(makeSpec("List", {"selection", "style", "class"}, false, S::Selection, "list"),
         [](const ViewBuildContext& ctx) {
-            lv_obj_t* obj = makeFlexContainer(ctx.parentObj, LV_FLEX_FLOW_COLUMN, 4, 4);
+            lv_obj_t* obj = makeFlexContainer(ctx.parentObj, LV_FLEX_FLOW_COLUMN, 6, 6);
             lv_obj_set_width(obj, lv_pct(100));
             lv_obj_set_scrollable(obj, true);
             return obj;
@@ -185,10 +229,13 @@ void FyreElementRegistry::registerBuiltInElements() {
 
     add(makeSpec("ListItem", {"title", "subtitle", "selected", "style", "class"}, false, S::None, "listitem", {}, false, {}, {}, {"activate"}),
         [](const ViewBuildContext& ctx) {
-            lv_obj_t* obj = makeFlexContainer(ctx.parentObj, LV_FLEX_FLOW_ROW, 4, 10);
+            const auto pal = themeColors(ctx.darkMode);
+            lv_obj_t* obj = makeFlexContainer(ctx.parentObj, LV_FLEX_FLOW_COLUMN, 4, 10);
             lv_obj_set_width(obj, lv_pct(100));
-            lv_obj_set_style_bg_color(obj, lv_color_hex(0x1E293B), LV_PART_MAIN);
+            lv_obj_set_style_bg_color(obj, lv_color_hex(pal.itemBg), LV_PART_MAIN);
             lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, LV_PART_MAIN);
+            lv_obj_set_style_border_width(obj, 1, LV_PART_MAIN);
+            lv_obj_set_style_border_color(obj, lv_color_hex(pal.cardBorder), LV_PART_MAIN);
             lv_obj_set_style_radius(obj, 8, LV_PART_MAIN);
             lv_obj_set_style_pad_all(obj, 10, LV_PART_MAIN);
             lv_obj_set_clickable(obj, true);
@@ -198,14 +245,16 @@ void FyreElementRegistry::registerBuiltInElements() {
     add(makeSpec("TabView", {"selected", "position", "style", "class"}, true, S::Selection, "tablist", {}, false, {"selected"}, {}, {"change"}),
         [](const ViewBuildContext& ctx) {
             lv_obj_t* obj = lv_tabview_create(ctx.parentObj);
-            lv_obj_set_size(obj, lv_pct(100), 220);
+            lv_tabview_set_tab_bar_size(obj, 42);
+            lv_obj_set_size(obj, lv_pct(100), 240);
             return obj;
         });
 
     add(makeSpec("Tab", {"title", "label", "style", "class"}, false, S::None, "tab"),
         [](const ViewBuildContext& ctx) {
-            lv_obj_t* obj = makeFlexContainer(ctx.parentObj, LV_FLEX_FLOW_COLUMN, 6, 6);
+            lv_obj_t* obj = makeFlexContainer(ctx.parentObj, LV_FLEX_FLOW_COLUMN, 8, 8);
             lv_obj_set_width(obj, lv_pct(100));
+            lv_obj_set_style_pad_all(obj, 8, LV_PART_MAIN);
             return obj;
         });
 
@@ -213,6 +262,14 @@ void FyreElementRegistry::registerBuiltInElements() {
         [](const ViewBuildContext& ctx) {
             lv_obj_t* obj = lv_tileview_create(ctx.parentObj);
             lv_obj_set_size(obj, lv_pct(100), 200);
+            return obj;
+        });
+
+    add(makeSpec("Tile", {"col", "row", "dir", "style", "class"}, false, S::None, "region"),
+        [](const ViewBuildContext& ctx) {
+            lv_obj_t* obj = makeFlexContainer(ctx.parentObj, LV_FLEX_FLOW_COLUMN, 8, 8);
+            lv_obj_set_size(obj, lv_pct(100), lv_pct(100));
+            lv_obj_set_style_pad_all(obj, 10, LV_PART_MAIN);
             return obj;
         });
 
@@ -246,9 +303,10 @@ void FyreElementRegistry::registerBuiltInElements() {
 
     add(makeSpec("Divider", {"orientation", "style", "class"}, false, S::None, "separator", {}, true),
         [](const ViewBuildContext& ctx) {
+            const auto pal = themeColors(ctx.darkMode);
             lv_obj_t* obj = lv_obj_create(ctx.parentObj);
             lv_obj_set_size(obj, lv_pct(100), 1);
-            lv_obj_set_style_bg_color(obj, lv_color_hex(0x334155), LV_PART_MAIN);
+            lv_obj_set_style_bg_color(obj, lv_color_hex(pal.divider), LV_PART_MAIN);
             lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, LV_PART_MAIN);
             lv_obj_set_style_border_width(obj, 0, LV_PART_MAIN);
             lv_obj_set_style_pad_all(obj, 0, LV_PART_MAIN);
@@ -259,33 +317,51 @@ void FyreElementRegistry::registerBuiltInElements() {
     // Typography & Text Widgets (4 — including PascalCase <Title>!)
     add(makeSpec("Label", {"text", "context", "style", "class"}, false, S::None, "", {}, true),
         [](const ViewBuildContext& ctx) {
+            const auto pal = themeColors(ctx.darkMode);
             lv_obj_t* lbl = lv_label_create(ctx.parentObj);
-            lv_obj_set_style_text_color(lbl, lv_color_hex(0xE2E8F0), LV_PART_MAIN);
+            lv_obj_set_style_text_font(lbl, &lv_font_montserrat_16, LV_PART_MAIN);
+            lv_obj_set_style_text_color(lbl, lv_color_hex(pal.textBody), LV_PART_MAIN);
             return lbl;
         });
 
     add(makeSpec("Text", {"text", "context", "wrap", "style", "class"}, false, S::None, "", {}, true),
         [](const ViewBuildContext& ctx) {
+            const auto pal = themeColors(ctx.darkMode);
             lv_obj_t* lbl = lv_label_create(ctx.parentObj);
-            lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
-            lv_obj_set_width(lbl, lv_pct(100));
-            lv_obj_set_style_text_color(lbl, lv_color_hex(0xE2E8F0), LV_PART_MAIN);
+            lv_obj_set_style_text_font(lbl, &lv_font_montserrat_16, LV_PART_MAIN);
+            lv_obj_set_style_text_color(lbl, lv_color_hex(pal.textBody), LV_PART_MAIN);
+            if (isRowParent(ctx.parentObj)) {
+                lv_obj_set_width(lbl, LV_SIZE_CONTENT);
+            } else {
+                lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
+                lv_obj_set_width(lbl, lv_pct(100));
+            }
             return lbl;
         });
 
     add(makeSpec("Heading", {"level", "text", "style", "class"}, false, S::None, "heading", {}, true),
         [](const ViewBuildContext& ctx) {
+            const auto pal = themeColors(ctx.darkMode);
             lv_obj_t* lbl = lv_label_create(ctx.parentObj);
-            lv_obj_set_style_text_color(lbl, lv_color_hex(0xF8FAFC), LV_PART_MAIN);
+            lv_obj_set_style_text_color(lbl, lv_color_hex(pal.textPrimary), LV_PART_MAIN);
             lv_obj_set_style_text_font(lbl, &lv_font_montserrat_22, LV_PART_MAIN);
+            if (!isRowParent(ctx.parentObj)) {
+                lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
+                lv_obj_set_width(lbl, lv_pct(100));
+            }
             return lbl;
         });
 
     add(makeSpec("Title", {"text", "style", "class"}, false, S::None, "heading", {}, true),
         [](const ViewBuildContext& ctx) {
+            const auto pal = themeColors(ctx.darkMode);
             lv_obj_t* lbl = lv_label_create(ctx.parentObj);
-            lv_obj_set_style_text_color(lbl, lv_color_hex(0xF8FAFC), LV_PART_MAIN);
-            lv_obj_set_style_text_font(lbl, &lv_font_montserrat_24, LV_PART_MAIN);
+            lv_obj_set_style_text_color(lbl, lv_color_hex(pal.textPrimary), LV_PART_MAIN);
+            lv_obj_set_style_text_font(lbl, &lv_font_montserrat_28, LV_PART_MAIN);
+            if (!isRowParent(ctx.parentObj)) {
+                lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
+                lv_obj_set_width(lbl, lv_pct(100));
+            }
             return lbl;
         });
 
@@ -297,6 +373,7 @@ void FyreElementRegistry::registerBuiltInElements() {
             lv_obj_set_style_radius(btn, 8, LV_PART_MAIN);
             lv_obj_set_style_pad_hor(btn, 14, LV_PART_MAIN);
             lv_obj_set_style_pad_ver(btn, 8, LV_PART_MAIN);
+            lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN);
             return btn;
         });
 
@@ -312,8 +389,10 @@ void FyreElementRegistry::registerBuiltInElements() {
 
     add(makeSpec("Checkbox", {"checked", "label", "disabled", "style", "class"}, true, S::Checked, "checkbox", {}, false, {"checked"}, {}, {"change"}),
         [](const ViewBuildContext& ctx) {
+            const auto pal = themeColors(ctx.darkMode);
             lv_obj_t* cb = lv_checkbox_create(ctx.parentObj);
-            lv_obj_set_style_text_color(cb, lv_color_hex(0xE2E8F0), LV_PART_MAIN);
+            lv_obj_set_style_text_font(cb, &lv_font_montserrat_16, LV_PART_MAIN);
+            lv_obj_set_style_text_color(cb, lv_color_hex(pal.textBody), LV_PART_MAIN);
             return cb;
         });
 
@@ -324,7 +403,7 @@ void FyreElementRegistry::registerBuiltInElements() {
             return sl;
         });
 
-    add(makeSpec("Arc", {"value", "min", "max", "in", "startAngle", "endAngle", "interactive", "style", "class"}, true, S::Numeric, "slider", {}, true, {"value"}, {}, {"change"}),
+    add(makeSpec("Arc", {"value", "min", "max", "in", "startAngle", "endAngle", "interactive", "animate", "style", "class"}, true, S::Numeric, "slider", {}, true, {"value"}, {}, {"change"}),
         [](const ViewBuildContext& ctx) {
             lv_obj_t* arc = lv_arc_create(ctx.parentObj);
             lv_obj_set_size(arc, 120, 120);
@@ -334,14 +413,14 @@ void FyreElementRegistry::registerBuiltInElements() {
     add(makeSpec("Bar", {"value", "min", "max", "style", "class"}, false, S::Numeric, "progressbar"),
         [](const ViewBuildContext& ctx) {
             lv_obj_t* bar = lv_bar_create(ctx.parentObj);
-            lv_obj_set_size(bar, 220, 12);
+            lv_obj_set_size(bar, 240, 14);
             return bar;
         });
 
     add(makeSpec("ProgressView", {"value", "min", "max", "total", "style", "class"}, false, S::Numeric, "progressbar"),
         [](const ViewBuildContext& ctx) {
             lv_obj_t* bar = lv_bar_create(ctx.parentObj);
-            lv_obj_set_size(bar, 220, 12);
+            lv_obj_set_size(bar, 240, 14);
             return bar;
         });
 
@@ -362,21 +441,45 @@ void FyreElementRegistry::registerBuiltInElements() {
     add(makeSpec("Dropdown", {"options", "selected", "style", "class"}, true, S::Selection, "combobox", {}, false, {"value"}, {}, {"change"}),
         [](const ViewBuildContext& ctx) {
             lv_obj_t* dd = lv_dropdown_create(ctx.parentObj);
-            lv_obj_set_width(dd, 180);
+            lv_obj_set_width(dd, 200);
             return dd;
         });
 
     add(makeSpec("Spinbox", {"value", "min", "max", "digits", "step", "style", "class"}, true, S::Numeric, "spinbutton", {}, false, {"value"}, {}, {"change"}),
         [](const ViewBuildContext& ctx) {
-            lv_obj_t* sb = lv_spinbox_create(ctx.parentObj);
-            lv_obj_set_width(sb, 120);
-            return sb;
+            lv_obj_t* wrap = makeFlexContainer(ctx.parentObj, LV_FLEX_FLOW_ROW, 4, 6);
+            lv_obj_set_flex_align(wrap, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+            lv_obj_t* decBtn = lv_button_create(wrap);
+            lv_obj_set_size(decBtn, 36, 36);
+            lv_obj_set_style_bg_color(decBtn, lv_color_hex(0x2563EB), LV_PART_MAIN);
+            lv_obj_set_style_radius(decBtn, 6, LV_PART_MAIN);
+            lv_obj_set_style_shadow_width(decBtn, 0, LV_PART_MAIN);
+            lv_obj_t* decLbl = lv_label_create(decBtn);
+            lv_label_set_text(decLbl, "-");
+            lv_obj_set_style_text_color(decLbl, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
+            lv_obj_center(decLbl);
+
+            lv_obj_t* sb = lv_spinbox_create(wrap);
+            lv_obj_set_width(sb, 96);
+
+            lv_obj_t* incBtn = lv_button_create(wrap);
+            lv_obj_set_size(incBtn, 36, 36);
+            lv_obj_set_style_bg_color(incBtn, lv_color_hex(0x2563EB), LV_PART_MAIN);
+            lv_obj_set_style_radius(incBtn, 6, LV_PART_MAIN);
+            lv_obj_set_style_shadow_width(incBtn, 0, LV_PART_MAIN);
+            lv_obj_t* incLbl = lv_label_create(incBtn);
+            lv_label_set_text(incLbl, "+");
+            lv_obj_set_style_text_color(incLbl, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
+            lv_obj_center(incLbl);
+
+            return wrap;
         });
 
     add(makeSpec("TextArea", {"value", "placeholder", "password", "oneLine", "maxLength", "style", "class"}, true, S::Text, "textbox", {}, false, {"value"}, {"focus"}, {"input", "change"}),
         [](const ViewBuildContext& ctx) {
             lv_obj_t* ta = lv_textarea_create(ctx.parentObj);
-            lv_obj_set_size(ta, 260, 84);
+            lv_obj_set_size(ta, 320, 92);
             return ta;
         });
 
@@ -398,7 +501,8 @@ void FyreElementRegistry::registerBuiltInElements() {
     add(makeSpec("Calendar", {"year", "month", "day", "style", "class"}, true, S::Date, "grid", {}, false, {"value"}, {}, {"change"}),
         [](const ViewBuildContext& ctx) {
             lv_obj_t* cal = lv_calendar_create(ctx.parentObj);
-            lv_obj_set_size(cal, 240, 220);
+            lv_obj_set_size(cal, 280, 250);
+            (void)lv_calendar_header_arrow_create(cal);
             return cal;
         });
 
@@ -406,7 +510,7 @@ void FyreElementRegistry::registerBuiltInElements() {
     add(makeSpec("Chart", {"type", "points", "min", "max", "color", "style", "class"}, false, S::None, "img", {}, true),
         [](const ViewBuildContext& ctx) {
             lv_obj_t* chart = lv_chart_create(ctx.parentObj);
-            lv_obj_set_size(chart, 280, 140);
+            lv_obj_set_size(chart, 280, 148);
             return chart;
         });
 
@@ -420,20 +524,17 @@ void FyreElementRegistry::registerBuiltInElements() {
     add(makeSpec("Scale", {"mode", "min", "max", "ticks", "majorEvery", "style", "class"}, false, S::None, "meter", {}, true),
         [](const ViewBuildContext& ctx) {
             lv_obj_t* sc = lv_scale_create(ctx.parentObj);
-            lv_obj_set_size(sc, 240, 48);
+            lv_obj_set_size(sc, 260, 52);
             return sc;
         });
 
     add(makeSpec("Canvas", {"width", "height", "fill", "style", "class"}, false, S::None, "img", {}, true),
         [](const ViewBuildContext& ctx) {
-            lv_obj_t* obj = lv_obj_create(ctx.parentObj);
-            lv_obj_set_size(obj, 180, 100);
-            lv_obj_set_style_bg_color(obj, lv_color_hex(0x0F172A), LV_PART_MAIN);
-            lv_obj_set_style_border_width(obj, 1, LV_PART_MAIN);
-            lv_obj_set_style_border_color(obj, lv_color_hex(0x38BDF8), LV_PART_MAIN);
-            lv_obj_set_style_radius(obj, 8, LV_PART_MAIN);
-            lv_obj_set_scrollable(obj, false);
-            return obj;
+            lv_obj_t* cv = lv_canvas_create(ctx.parentObj);
+            lv_obj_set_style_radius(cv, 8, LV_PART_MAIN);
+            lv_obj_set_style_clip_corner(cv, true, LV_PART_MAIN);
+            lv_obj_set_scrollable(cv, false);
+            return cv;
         });
 
     add(makeSpec("Line", {"points", "width", "color", "style", "class"}, false, S::None, "presentation", {}, true),
@@ -495,8 +596,9 @@ void FyreElementRegistry::registerBuiltInElements() {
 
     add(makeSpec("Modal", {"open", "title", "presentation", "style", "class"}, false, S::None, "dialog", {"content"}, false, {"open"}, {}, {"dismiss"}),
         [](const ViewBuildContext& ctx) {
+            const auto pal = themeColors(ctx.darkMode);
             lv_obj_t* obj = makeFlexContainer(ctx.parentObj, LV_FLEX_FLOW_COLUMN, 8, 8);
-            lv_obj_set_style_bg_color(obj, lv_color_hex(0x0F172A), LV_PART_MAIN);
+            lv_obj_set_style_bg_color(obj, lv_color_hex(pal.modalBg), LV_PART_MAIN);
             lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, LV_PART_MAIN);
             lv_obj_set_style_border_width(obj, 2, LV_PART_MAIN);
             lv_obj_set_style_border_color(obj, lv_color_hex(0x38BDF8), LV_PART_MAIN);
@@ -507,11 +609,12 @@ void FyreElementRegistry::registerBuiltInElements() {
 
     add(makeSpec("Dialog", {"title", "message", "open", "style", "class"}, false, S::None, "dialog"),
         [](const ViewBuildContext& ctx) {
+            const auto pal = themeColors(ctx.darkMode);
             lv_obj_t* obj = makeFlexContainer(ctx.parentObj, LV_FLEX_FLOW_COLUMN, 8, 8);
-            lv_obj_set_style_bg_color(obj, lv_color_hex(0x1E293B), LV_PART_MAIN);
+            lv_obj_set_style_bg_color(obj, lv_color_hex(pal.dialogBg), LV_PART_MAIN);
             lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, LV_PART_MAIN);
             lv_obj_set_style_border_width(obj, 1, LV_PART_MAIN);
-            lv_obj_set_style_border_color(obj, lv_color_hex(0x475569), LV_PART_MAIN);
+            lv_obj_set_style_border_color(obj, lv_color_hex(pal.dialogBorder), LV_PART_MAIN);
             lv_obj_set_style_radius(obj, 12, LV_PART_MAIN);
             lv_obj_set_style_pad_all(obj, 14, LV_PART_MAIN);
             return obj;
@@ -538,7 +641,7 @@ void FyreElementRegistry::registerBuiltInElements() {
             return obj;
         });
 
-    add(makeSpec("RoundedRectangle", {"width", "height", "cornerRadius", "fill", "stroke", "style", "class"}, false, S::None, "presentation", {}, true),
+    add(makeSpec("RoundedRectangle", {"width", "height", "cornerRadius", "fill", "stroke", "animate", "style", "class"}, false, S::None, "presentation", {}, true),
         [](const ViewBuildContext& ctx) {
             lv_obj_t* obj = lv_obj_create(ctx.parentObj);
             lv_obj_set_size(obj, 72, 48);

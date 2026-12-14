@@ -647,6 +647,199 @@ void testFontsAriaFocusDedupAndDevTools(HeadlessLvglFixture& fx) {
 #endif
 }
 
+// Helper: iteratively locate a node ID in FyreNodeStore by `id="..."` attribute.
+NodeId findNodeIdByAttrId(const FyreNodeStore& store, std::string_view attrId) {
+    if (!store.rootId().has_value()) return kInvalidNodeId;
+    std::vector<NodeId> stack{*store.rootId()};
+    while (!stack.empty()) {
+        const NodeId cur = stack.back();
+        stack.pop_back();
+        const FyreNode* fn = store.findNode(cur);
+        if (fn == nullptr) continue;
+        if (fn->attribute("id") == attrId) return cur;
+        for (NodeId cid : fn->childIds) stack.push_back(cid);
+    }
+    return kInvalidNodeId;
+}
+
+// Helper: locate first descendant LVGL button whose label text matches `labelText`.
+lv_obj_t* findButtonByLabelText(lv_obj_t* root, std::string_view labelText) {
+    if (root == nullptr) return nullptr;
+    std::vector<lv_obj_t*> stack{root};
+    while (!stack.empty()) {
+        lv_obj_t* cur = stack.back();
+        stack.pop_back();
+        if (lv_obj_has_class(cur, &lv_button_class)) {
+            const uint32_t c = lv_obj_get_child_count(cur);
+            for (uint32_t i = 0; i < c; ++i) {
+                lv_obj_t* ch = lv_obj_get_child(cur, static_cast<int32_t>(i));
+                if (ch != nullptr && lv_obj_check_type(ch, &lv_label_class)) {
+                    const char* txt = lv_label_get_text(ch);
+                    if (txt != nullptr && std::string_view(txt) == labelText) {
+                        return cur;
+                    }
+                }
+            }
+        }
+        const uint32_t cnt = lv_obj_get_child_count(cur);
+        for (uint32_t i = 0; i < cnt; ++i) {
+            lv_obj_t* ch = lv_obj_get_child(cur, static_cast<int32_t>(i));
+            if (ch != nullptr) stack.push_back(ch);
+        }
+    }
+    return nullptr;
+}
+
+// Category 11 (`SPEC.md` §12.1): Real multi-frame interactive LVGL event dispatch, incremental
+// widget identity & sibling ordering, style reset, Chart leak guard, Link security, Prompt modal.
+void testInteractiveLvglEventsAndIncrementalReconcile(HeadlessLvglFixture& fx) {
+    auto host = std::make_unique<ProgrammaticMockHost>("lvgl");
+    auto* rawHost = host.get();
+    FyreEngine engine(std::move(host));
+    engine.diagnostics().setMirrorToStderr(false);
+    EXPECT(engine.start() == Status::Ok);
+
+    FyreTabSession* tab = engine.createTab("");
+    EXPECT(tab != nullptr);
+    tab->mount(fx.screen(), fx.group);
+
+    // 1. Mount initial VML with styled card, Chart, nested-child Button, Spinner, and malicious Link
+    EXPECT(rawHost->loadVml(tab->tabId(), "https://fyre.local/cat11", R"VML(<!doctype lvgl+vml>
+<vml>
+  <body>
+    <VStack id="root-stack" spacing="8">
+      <Label id="lbl-first">First</Label>
+      <Label id="lbl-third">Third</Label>
+      <Card id="styled-card" style=".border_width(4).radius(20)">
+        <Label id="card-text">Card Body</Label>
+      </Card>
+      <Button id="rich-btn">
+        <HStack spacing="6"><Label id="btn-inner-a">Icon</Label><Label id="btn-inner-b">Launch</Label></HStack>
+      </Button>
+      <Chart id="live-chart" type="line" points="10,20,30,40"/>
+      <Spinner id="live-spinner" animTime="900"/>
+      <Link id="evil-link" href="javascript:alert(1)">XSS Link</Link>
+    </VStack>
+  </body>
+</vml>)VML") == Status::Ok);
+
+    const NodeId stackId = findNodeIdByAttrId(tab->nodeStore(), "root-stack");
+    const NodeId firstId = findNodeIdByAttrId(tab->nodeStore(), "lbl-first");
+    const NodeId thirdId = findNodeIdByAttrId(tab->nodeStore(), "lbl-third");
+    const NodeId cardId = findNodeIdByAttrId(tab->nodeStore(), "styled-card");
+    const NodeId richBtnId = findNodeIdByAttrId(tab->nodeStore(), "rich-btn");
+    const NodeId chartId = findNodeIdByAttrId(tab->nodeStore(), "live-chart");
+    const NodeId evilLinkId = findNodeIdByAttrId(tab->nodeStore(), "evil-link");
+    EXPECT(stackId != kInvalidNodeId && firstId != kInvalidNodeId && thirdId != kInvalidNodeId);
+    EXPECT(cardId != kInvalidNodeId && richBtnId != kInvalidNodeId && chartId != kInvalidNodeId && evilLinkId != kInvalidNodeId);
+
+    lv_obj_t* const firstObjBefore = tab->reconciler().widgetForNode(firstId);
+    lv_obj_t* const thirdObjBefore = tab->reconciler().widgetForNode(thirdId);
+    lv_obj_t* const cardObj = tab->reconciler().widgetForNode(cardId);
+    lv_obj_t* const richBtnObj = tab->reconciler().widgetForNode(richBtnId);
+    lv_obj_t* const chartObj = tab->reconciler().widgetForNode(chartId);
+    lv_obj_t* const evilLinkObj = tab->reconciler().widgetForNode(evilLinkId);
+    EXPECT(firstObjBefore != nullptr && thirdObjBefore != nullptr && cardObj != nullptr);
+    EXPECT(richBtnObj != nullptr && chartObj != nullptr && evilLinkObj != nullptr);
+
+    // Verify <Button> preserved nested child elements (not dropped!)
+    EXPECT(findNodeIdByAttrId(tab->nodeStore(), "btn-inner-a") != kInvalidNodeId);
+    EXPECT(tab->reconciler().widgetForNode(findNodeIdByAttrId(tab->nodeStore(), "btn-inner-a")) != nullptr);
+    EXPECT(lv_obj_get_child_count(richBtnObj) >= 1);
+
+    // Verify initial style was applied on cardObj (border_width=4, radius=20)
+    EXPECT(lv_obj_get_style_border_width(cardObj, LV_PART_MAIN) == 4);
+    EXPECT(lv_obj_get_style_radius(cardObj, LV_PART_MAIN) == 20);
+
+    // 2. Incremental InsertNode between lbl-first and lbl-third + RemoveAttribute("style") + Chart update
+    SubtreeNode middle;
+    middle.id = 90001;
+    middle.kind = NodeKind::Element;
+    middle.tagName = "Label";
+    middle.attributes.push_back(KeyValue{"id", "lbl-second"});
+    SubtreeNode midTxt;
+    midTxt.id = 90002;
+    midTxt.kind = NodeKind::Text;
+    midTxt.textValue = "Second";
+    middle.children.push_back(std::move(midTxt));
+
+    RenderCommit inc;
+    inc.tabId = tab->tabId();
+    inc.sequence = tab->nodeStore().lastAppliedSequence() + 1;
+    inc.ops.push_back(RenderOp::insertSubtree(stackId, firstId, std::move(middle)));
+    inc.ops.push_back(RenderOp::removeAttribute(cardId, "style"));
+    inc.ops.push_back(RenderOp::setAttribute(chartId, "points", "15,25,35,45,55"));
+    rawHost->emitCommit(inc);
+
+    // Verify sibling pointer identity preserved (true incremental reconcile, NOT full teardown!)
+    EXPECT(tab->reconciler().widgetForNode(firstId) == firstObjBefore);
+    EXPECT(tab->reconciler().widgetForNode(thirdId) == thirdObjBefore);
+    lv_obj_t* const secondObj = tab->reconciler().widgetForNode(90001);
+    EXPECT(secondObj != nullptr);
+    EXPECT(std::string_view(lv_label_get_text(secondObj)) == "Second");
+    // Verify exact sibling visual ordering: first < second < third
+    EXPECT(lv_obj_get_index(firstObjBefore) < lv_obj_get_index(secondObj));
+    EXPECT(lv_obj_get_index(secondObj) < lv_obj_get_index(thirdObjBefore));
+
+    // Verify removing `style` reset local border_width(4) & radius(20) back to Card theme defaults!
+    EXPECT(lv_obj_get_style_border_width(cardObj, LV_PART_MAIN) != 4);
+    EXPECT(lv_obj_get_style_radius(cardObj, LV_PART_MAIN) != 20);
+
+    // Verify <Chart> did NOT leak duplicate series across updates (must have exactly 1 series)
+    int seriesCount = 0;
+    for (lv_chart_series_t* s = lv_chart_get_series_next(chartObj, nullptr);
+         s != nullptr;
+         s = lv_chart_get_series_next(chartObj, s)) {
+        ++seriesCount;
+    }
+    EXPECT(seriesCount == 1);
+
+    // 3. Real LVGL LV_EVENT_CLICKED on malicious <Link href="javascript:alert(1)"> MUST be blocked!
+    engine.diagnostics().resetDeduplication();
+    engine.diagnostics().clearHistory();
+    lv_obj_send_event(evilLinkObj, LV_EVENT_CLICKED, nullptr);
+    bool sawAttrBlocked = false;
+    for (const auto& ev : engine.diagnostics().recentEvents()) {
+        if (ev.code == DiagCode::kAttrInvalid) sawAttrBlocked = true;
+    }
+    EXPECT(sawAttrBlocked);
+
+    // 4. Real LVGL Prompt lv_msgbox modal with editable lv_textarea + async OK close
+    std::optional<DialogResponse> receivedPromptResp;
+    rawHost->setDialogHook([&](uint64_t, const DialogResponse& r) { receivedPromptResp = r; });
+    rawHost->emitDialog(DialogRequest{701, tab->tabId(), DialogKind::Prompt, "Hostname?", "old-host"});
+    EXPECT(tab->dialogObject() != nullptr);
+    EXPECT(tab->dialogPromptInput() != nullptr);
+    lv_textarea_set_text(tab->dialogPromptInput(), "new-kiosk-42");
+    lv_obj_t* footer = lv_msgbox_get_footer(tab->dialogObject());
+    lv_obj_t* okBtn = (footer != nullptr && lv_obj_get_child_count(footer) > 0)
+        ? lv_obj_get_child(footer, 0)
+        : findButtonByLabelText(tab->dialogObject(), "OK");
+    EXPECT(okBtn != nullptr);
+    lv_obj_send_event(okBtn, LV_EVENT_CLICKED, nullptr);
+    lv_tick_inc(16);
+    lv_timer_handler();
+    EXPECT(receivedPromptResp.has_value() && receivedPromptResp->accepted);
+    EXPECT(receivedPromptResp->text.value_or("") == "new-kiosk-42");
+    EXPECT(tab->dialogObject() == nullptr);
+
+    // 5. Real GeometrySnapshot reports non-zero measured layout bounds
+    lv_tick_inc(16);
+    lv_timer_handler();
+    tab->syncGeometry();
+    const auto& geom = engine.host().geometrySnapshot(tab->tabId());
+    const auto cardBox = geom.layoutBox(cardId);
+    EXPECT(cardBox.has_value() && cardBox->width > 0.0 && cardBox->height > 0.0);
+
+    // 6. Reduced-motion toggle updates reconciler state & pauses spinner animations cleanly
+    tab->reconciler().setReducedMotion(true);
+    EXPECT(tab->reconciler().isReducedMotion());
+    tab->reconciler().setReducedMotion(false);
+    EXPECT(!tab->reconciler().isReducedMotion());
+
+    engine.shutdown();
+}
+
 } // namespace
 
 int main() {
@@ -659,6 +852,7 @@ int main() {
     test4TierLifecycleAndDiskCache();
     testNavigationDialogsDeepLinksAndRestorableState(fx);
     testFontsAriaFocusDedupAndDevTools(fx);
+    testInteractiveLvglEventsAndIncrementalReconcile(fx);
 
     std::cout << "fyre_lvgl_tests: " << g_passed << " assertions passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

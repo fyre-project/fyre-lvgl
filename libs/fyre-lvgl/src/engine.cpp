@@ -200,10 +200,12 @@ void FyreEngine::setClientProfile(bridge::ClientProfile profile) {
         m_host->setClientProfile(m_profile);
         m_host->setPreferences(m_prefs);
     }
+    const bool isDark = (m_prefs.colorScheme != bridge::ColorScheme::Light);
     for (auto& [tid, sess] : m_tabs) {
         (void)tid;
         if (sess) {
             sess->reconciler().setReducedMotion(m_prefs.reducedMotion);
+            sess->setDarkMode(isDark);
         }
     }
 }
@@ -221,10 +223,12 @@ void FyreEngine::setPreferences(bridge::UserPreferences prefs) {
         m_host->setPreferences(m_prefs);
         m_host->setClientProfile(m_profile);
     }
+    const bool isDark = (m_prefs.colorScheme != bridge::ColorScheme::Light);
     for (auto& [tid, sess] : m_tabs) {
         (void)tid;
         if (sess) {
             sess->reconciler().setReducedMotion(m_prefs.reducedMotion);
+            sess->setDarkMode(isDark);
         }
     }
 }

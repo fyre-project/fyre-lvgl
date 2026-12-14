@@ -33,7 +33,7 @@ struct ErrorBannerState {
 };
 
 // Per-tab session state owning FyreNodeStore, NavigationCoordinator, LvglReconciler,
-// FIFO pendingDialogs, ConnectionState, and lifecycle presentation (`SPEC.md` §4.1 & §9).
+// FIFO pendingDialogs, ConnectionState, modals, and lifecycle presentation (`SPEC.md` §4.1 & §9).
 class FyreTabSession {
 public:
     FyreTabSession(FyreEngine& engine, bridge::TabId tabId);
@@ -53,12 +53,22 @@ public:
     void mount(lv_obj_t* container, lv_group_t* focusGroup = nullptr);
     void unmount();
 
+    void setOnNavigationCallback(std::function<void(const bridge::NavigationEvent&)> cb);
+    void setDarkMode(bool darkMode);
+    void setDisplayScaleFactor(double scaleFactor) noexcept { m_scaleFactor = scaleFactor; }
+
     void navigate(std::string_view url);
     void reload();
     void goBack();
     void goForward();
     void goHistory(int64_t delta);
     void popToRoot();
+
+    // Modal sheet & full-screen cover presentations (`SPEC.md` §9.1)
+    void presentSheet(std::string url, std::string title = "Sheet");
+    void presentFullScreenCover(std::string url, std::string title = "Full Screen Cover");
+    void dismissSheet(bool async = false);
+    void dismissFullScreenCover(bool async = false);
 
     // User input dispatch (with frozen-snapshot suppression FYRE-EVT-002 & JSON check FYRE-EVT-001).
     void dispatchActivate(bridge::NodeId nodeId);
@@ -89,26 +99,39 @@ public:
     [[nodiscard]] const bridge::DialogRequest* activeDialog() const noexcept {
         return m_pendingDialogs.empty() ? nullptr : &m_pendingDialogs.front();
     }
-    bool respondToDialog(uint64_t requestId, bool accepted, std::optional<std::string> text = std::nullopt);
+    bool respondToDialog(
+        uint64_t requestId,
+        bool accepted,
+        std::optional<std::string> text = std::nullopt,
+        bool asyncWidgetClose = false);
     void cancelAllPendingDialogs();
 
     // Connection state, error banner, lifecycle overlays & frozen snapshots
     [[nodiscard]] const bridge::ConnectionState& connectionState() const noexcept { return m_connectionState; }
     [[nodiscard]] bool hasRenderedBody() const noexcept { return m_store.rootId().has_value(); }
     [[nodiscard]] const ErrorBannerState& errorBanner() const noexcept { return m_errorBanner; }
-    void dismissErrorBanner();
-    void retryLastFailure();
+    void dismissErrorBanner(bool async = false);
+    void retryLastFailure(bool async = false);
 
     [[nodiscard]] const std::optional<ResolvedLifecycleTemplate>& activeLifecycleTemplate() const noexcept {
         return m_activeLifecycleTemplate;
     }
     [[nodiscard]] bool isShowingLifecycleReplace() const noexcept { return m_showingLifecycleReplace; }
-    void triggerLifecycleAction(std::string_view action);
+    void triggerLifecycleAction(std::string_view action, bool async = false);
+
+    // Live mounted overlay widget accessors (for inspection & interactive tests)
+    [[nodiscard]] lv_obj_t* lifecycleOverlayObject() const noexcept { return m_lifecycleContainer; }
+    [[nodiscard]] lv_obj_t* errorBannerObject() const noexcept { return m_errorBannerObj; }
+    [[nodiscard]] lv_obj_t* dialogObject() const noexcept { return m_dialogObj; }
+    [[nodiscard]] lv_obj_t* dialogPromptInput() const noexcept { return m_dialogPromptInput; }
+    [[nodiscard]] lv_obj_t* sheetModalObject() const noexcept { return m_sheetModalObj; }
+    [[nodiscard]] lv_obj_t* coverModalObject() const noexcept { return m_coverModalObj; }
 
     void setFrozenSnapshotPreview(std::optional<FyreNodeSnapshot> snapshot);
     [[nodiscard]] bool isRenderingFrozenSnapshot() const noexcept { return m_frozenSnapshot.has_value(); }
 
     void syncGeometry();
+    size_t pollAsyncMedia();
     void handleMemoryPressure(uint8_t level);
 
     // Restorable session state (`SPEC.md` §4.4)
@@ -124,10 +147,16 @@ public:
 
 private:
     void dispatchInputGuarded(const bridge::InputEvent& ev, bridge::NodeId nodeId);
+    std::string resolveNavigationUrl(std::string_view url) const;
     void presentActiveDialogOnLvgl();
-    void dismissDialogWidget();
+    void dismissDialogWidget(bool async = false);
+    void presentModalsOnLvgl();
+    void dismissModalWidgets(bool async = false);
     void updateLifecycleOverlay(bridge::LifecycleTemplateKind kind);
-    void clearLifecycleOverlay();
+    void renderLifecycleOverlayOnLvgl();
+    void clearLifecycleOverlay(bool async = false);
+    void renderErrorBannerOnLvgl();
+    void clearErrorBannerWidget(bool async = false);
 
     FyreEngine& m_engine;
     bridge::TabId m_tabId = 0;
@@ -136,9 +165,15 @@ private:
     LvglReconciler m_reconciler;
 
     lv_obj_t* m_mountContainer = nullptr;
+    lv_group_t* m_focusGroup = nullptr;
     lv_obj_t* m_dialogObj = nullptr;
+    lv_obj_t* m_dialogPromptInput = nullptr;
     lv_obj_t* m_lifecycleContainer = nullptr;
+    lv_obj_t* m_errorBannerObj = nullptr;
+    lv_obj_t* m_sheetModalObj = nullptr;
+    lv_obj_t* m_coverModalObj = nullptr;
 
+    std::function<void(const bridge::NavigationEvent&)> m_onNavigationCb;
     std::deque<bridge::DialogRequest> m_pendingDialogs;
     bridge::ConnectionState m_connectionState = bridge::ConnectionState::launch();
     ErrorBannerState m_errorBanner;
@@ -146,6 +181,7 @@ private:
     std::optional<ResolvedLifecycleTemplate> m_activeLifecycleTemplate;
     bool m_showingLifecycleReplace = false;
     std::optional<FyreNodeSnapshot> m_frozenSnapshot;
+    double m_scaleFactor = 1.0;
 };
 
 } // namespace fyre::lvgl

@@ -27,6 +27,7 @@ struct ViewBuildContext {
     lv_obj_t* parentObj = nullptr;
     FyreDiagnostics* diagnostics = nullptr;
     bool isFrozenSnapshot = false;
+    bool darkMode = true;
 };
 
 using ViewBuilderFn = std::function<lv_obj_t*(const ViewBuildContext&)>;

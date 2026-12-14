@@ -66,6 +66,26 @@ bool isValidSfntMagic(const std::vector<uint8_t>& bytes) {
     return ttf || otf || ttc || macTrue;
 }
 
+int32_t clampFontPixelSize(int32_t px) noexcept {
+    if (px <= 0) return 16;
+    return std::clamp(px, 8, 96);
+}
+
+void destroyFaceFonts(RegisteredFontFace& face) {
+#if LV_USE_TINY_TTF
+    if (lv_is_initialized()) {
+        for (auto& [sz, font] : face.sizedFonts) {
+            (void)sz;
+            if (font != nullptr) {
+                lv_tiny_ttf_destroy(font);
+            }
+        }
+    }
+#endif
+    face.sizedFonts.clear();
+    face.lvglFont = nullptr;
+}
+
 } // namespace
 
 FyreFontRegistry::~FyreFontRegistry() {
@@ -154,7 +174,7 @@ bool FyreFontRegistry::registerFontFace(
         payload.style,
         payload.display,
         std::move(bytes),
-        14,
+        16,
         diag,
         nodeSummary);
 }
@@ -205,24 +225,38 @@ bool FyreFontRegistry::registerFontBytes(
         return false;
     }
 
-    RegisteredFontFace face;
-    face.family = std::move(family);
-    face.weight = weight;
-    face.style = style;
-    face.display = display;
-    face.sfntBytes = std::move(bytes);
-    face.pixelSize = pixelSize > 0 ? pixelSize : 14;
+    const int32_t clampedPx = clampFontPixelSize(pixelSize);
+    auto face = std::make_unique<RegisteredFontFace>();
+    face->family = std::move(family);
+    face->weight = weight;
+    face->style = style;
+    face->display = display;
+    face->sfntBytes = std::move(bytes);
+    face->pixelSize = clampedPx;
 
 #if LV_USE_TINY_TTF
     if (lv_is_initialized()) {
-        face.lvglFont = lv_tiny_ttf_create_data(
-            face.sfntBytes.data(),
-            face.sfntBytes.size(),
-            face.pixelSize);
+        lv_font_t* created = lv_tiny_ttf_create_data(
+            face->sfntBytes.data(),
+            face->sfntBytes.size(),
+            clampedPx);
+        if (created != nullptr) {
+            face->lvglFont = created;
+            face->sizedFonts[clampedPx] = created;
+        }
     }
 #endif
 
     std::lock_guard<std::mutex> lock(m_mutex);
+    const std::string lowerFamily = toLowerAscii(face->family);
+    for (auto& existing : m_faces) {
+        if (existing && toLowerAscii(existing->family) == lowerFamily
+            && existing->weight == face->weight && existing->style == face->style) {
+            destroyFaceFonts(*existing);
+            existing = std::move(face);
+            return true;
+        }
+    }
     m_faces.push_back(std::move(face));
     return true;
 }
@@ -235,9 +269,11 @@ const lv_font_t* FyreFontRegistry::builtInFontForSize(int32_t pixelSize) noexcep
     if (pixelSize <= 19) return &lv_font_montserrat_18;
     if (pixelSize <= 21) return &lv_font_montserrat_20;
     if (pixelSize <= 23) return &lv_font_montserrat_22;
-    if (pixelSize <= 26) return &lv_font_montserrat_24;
+    if (pixelSize <= 25) return &lv_font_montserrat_24;
+    if (pixelSize <= 27) return &lv_font_montserrat_26;
     if (pixelSize <= 30) return &lv_font_montserrat_28;
-    return &lv_font_montserrat_32;
+    if (pixelSize <= 34) return &lv_font_montserrat_32;
+    return &lv_font_montserrat_36;
 }
 
 const lv_font_t* FyreFontRegistry::resolveFont(
@@ -246,34 +282,52 @@ const lv_font_t* FyreFontRegistry::resolveFont(
     bridge::FontStyle style,
     int32_t pixelSize) const {
     const std::string targetLower = toLowerAscii(family);
+    const int32_t clampedPx = clampFontPixelSize(pixelSize);
     std::lock_guard<std::mutex> lock(m_mutex);
 
     const RegisteredFontFace* best = nullptr;
     int bestScore = 1000000;
-    for (const RegisteredFontFace& face : m_faces) {
-        if (toLowerAscii(face.family) != targetLower) {
+    for (const auto& facePtr : m_faces) {
+        if (!facePtr || toLowerAscii(facePtr->family) != targetLower) {
             continue;
         }
-        int score = std::abs(static_cast<int>(face.weight) - static_cast<int>(weight));
-        if (face.style != style) {
+        int score = std::abs(static_cast<int>(facePtr->weight) - static_cast<int>(weight));
+        if (facePtr->style != style) {
             score += 500;
         }
         if (score < bestScore) {
             bestScore = score;
-            best = &face;
+            best = facePtr.get();
         }
     }
-    if (best != nullptr && best->lvglFont != nullptr) {
-        return best->lvglFont;
+    if (best != nullptr) {
+        if (const auto it = best->sizedFonts.find(clampedPx); it != best->sizedFonts.end() && it->second != nullptr) {
+            return it->second;
+        }
+#if LV_USE_TINY_TTF
+        if (lv_is_initialized() && !best->sfntBytes.empty()) {
+            lv_font_t* sized = lv_tiny_ttf_create_data(
+                best->sfntBytes.data(),
+                best->sfntBytes.size(),
+                clampedPx);
+            if (sized != nullptr) {
+                best->sizedFonts[clampedPx] = sized;
+                return sized;
+            }
+        }
+#endif
+        if (best->lvglFont != nullptr) {
+            return best->lvglFont;
+        }
     }
-    return builtInFontForSize(pixelSize);
+    return builtInFontForSize(clampedPx);
 }
 
 bool FyreFontRegistry::hasRegisteredFamily(std::string_view family) const {
     const std::string targetLower = toLowerAscii(family);
     std::lock_guard<std::mutex> lock(m_mutex);
-    for (const RegisteredFontFace& face : m_faces) {
-        if (toLowerAscii(face.family) == targetLower) {
+    for (const auto& facePtr : m_faces) {
+        if (facePtr && toLowerAscii(facePtr->family) == targetLower) {
             return true;
         }
     }
@@ -287,14 +341,11 @@ size_t FyreFontRegistry::registeredCount() const {
 
 void FyreFontRegistry::clear() {
     std::lock_guard<std::mutex> lock(m_mutex);
-#if LV_USE_TINY_TTF
-    for (RegisteredFontFace& face : m_faces) {
-        if (face.lvglFont != nullptr && lv_is_initialized()) {
-            lv_tiny_ttf_destroy(face.lvglFont);
-            face.lvglFont = nullptr;
+    for (auto& facePtr : m_faces) {
+        if (facePtr) {
+            destroyFaceFonts(*facePtr);
         }
     }
-#endif
     m_faces.clear();
 }
 

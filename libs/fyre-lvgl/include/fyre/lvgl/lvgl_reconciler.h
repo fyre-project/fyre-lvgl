@@ -16,6 +16,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 struct _lv_obj_t;
@@ -53,20 +54,37 @@ public:
     void unmount();
 
     void setCallbacks(ReconcilerCallbacks callbacks);
-    void setReducedMotion(bool reduced) noexcept { m_reducedMotion = reduced; }
+    void setReducedMotion(bool reduced);
+    [[nodiscard]] bool isReducedMotion() const noexcept { return m_reducedMotion; }
+    void setDarkMode(bool darkMode);
+    [[nodiscard]] bool isDarkMode() const noexcept { return m_darkMode; }
     void setFrozenSnapshotMode(bool frozen) noexcept { m_isFrozenSnapshot = frozen; }
     void setLifecycleContext(LifecycleContextValues ctx) { m_lifecycleCtx = std::move(ctx); }
 
     // Applies an atomic CommitApplyResult incrementally onto the mounted LVGL tree.
     void reconcile(const FyreNodeStore& store, const CommitApplyResult& diff);
 
+    // Re-syncs styles & theme defaults across all currently mounted widgets (e.g. after theme toggle).
+    void syncAllMountedWidgets(const FyreNodeStore& store);
+
     // Renders a full frozen FyreNodeSnapshot (with isFrozenSnapshot = true).
     void renderSnapshot(const FyreNodeSnapshot& snapshot);
 
-    // Publishes real measured `lv_obj_get_coords()` & scroll metrics into GeometrySnapshot.
-    void syncGeometry(const FyreNodeStore& store, bridge::GeometrySnapshot& geometry);
+    // Renders an auxiliary standalone VML SubtreeNode (e.g. lifecycle templates / modals) into
+    // `targetParent` without touching `m_widgets` / `m_bindings` (safe against NodeId overlap).
+    lv_obj_t* renderAuxiliarySubtree(const bridge::SubtreeNode& root, lv_obj_t* targetParent);
+
+    // Publishes real measured `lv_obj_get_coords()` & scroll metrics in true LVGL paint order.
+    void syncGeometry(
+        const FyreNodeStore& store,
+        bridge::GeometrySnapshot& geometry,
+        double scaleFactor = 1.0);
+
+    // Drains completed background AsyncImage loads safely on the LVGL UI thread.
+    size_t pollAsyncMedia(const FyreNodeStore& store);
 
     [[nodiscard]] lv_obj_t* widgetForNode(bridge::NodeId nodeId) const;
+    [[nodiscard]] lv_obj_t* innerControlForNode(bridge::NodeId nodeId) const;
     [[nodiscard]] size_t mountedWidgetCount() const noexcept { return m_widgets.size(); }
     [[nodiscard]] std::optional<AriaMetadata> ariaForNode(bridge::NodeId nodeId) const;
 
@@ -75,8 +93,11 @@ public:
 
 private:
     struct NodeBinding;
+    struct AuxBinding;
     struct OwnedImageResource;
     struct OwnedLinePoints;
+    struct OwnedCanvasResource;
+    struct OwnedGridResource;
 
     void clearMountedTree();
     lv_obj_t* buildSubtreeIterative(
@@ -88,15 +109,23 @@ private:
         const FyreNode& node,
         lv_obj_t* obj,
         const std::function<const FyreNode*(bridge::NodeId)>& lookup);
+    void resetTrackedLocalStyles(const FyreNode& node, lv_obj_t* obj, NodeBinding* binding);
+    void applyWidgetThemeDefaults(std::string_view tagName, lv_obj_t* obj, bool darkMode);
     void applyModifiersToObject(
         const FyreNode& node,
         lv_obj_t* obj,
+        NodeBinding* binding,
         const std::function<const FyreNode*(bridge::NodeId)>& lookup);
     void applySingleBuiltInModifier(
         const ParsedModifierCall& call,
         const FyreNode& node,
         lv_obj_t* obj,
+        NodeBinding* binding,
         const std::function<const FyreNode*(bridge::NodeId)>& lookup);
+    void recordLocalStyleProp(NodeBinding* binding, uint32_t prop, uint32_t selector);
+    void syncSpinnerAndMotionState(lv_obj_t* obj, const FyreNode* node, NodeBinding* binding);
+    void syncGridChildrenLayout(const FyreNode& parentNode, lv_obj_t* gridObj);
+    void syncKeyboardBindings(const FyreNodeStore* store);
     void applyScrollRequest(const CommitApplyResult::ScrollRequest& req);
     void applyFocusTarget(std::optional<bridge::NodeId> target);
 
@@ -113,17 +142,21 @@ private:
     lv_group_t* m_focusGroup = nullptr;
     ReconcilerCallbacks m_callbacks;
     bool m_reducedMotion = false;
+    bool m_darkMode = true;
     bool m_isFrozenSnapshot = false;
     bool m_suppressControlCallbacks = false;
     bool m_suppressFocusCallbacks = false;
     bool m_clearing = false;
     LifecycleContextValues m_lifecycleCtx;
+    std::shared_ptr<bool> m_aliveToken = std::make_shared<bool>(true);
 
     std::unordered_map<bridge::NodeId, lv_obj_t*> m_widgets;
     std::unordered_map<bridge::NodeId, NodeBinding*> m_bindings;
     std::unordered_map<bridge::NodeId, AriaMetadata> m_ariaMap;
     std::unordered_map<bridge::NodeId, std::unique_ptr<OwnedImageResource>> m_imageResources;
     std::unordered_map<bridge::NodeId, std::unique_ptr<OwnedLinePoints>> m_linePoints;
+    std::unordered_map<bridge::NodeId, std::unique_ptr<OwnedCanvasResource>> m_canvasResources;
+    std::unordered_map<bridge::NodeId, std::unique_ptr<OwnedGridResource>> m_gridResources;
 };
 
 } // namespace fyre::lvgl

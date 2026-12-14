@@ -8,12 +8,15 @@ std::string tokensVssBody() {
   :root {
     --surface: #0f172a;
     --card-bg: #161f30;
+    --vss-card-bg: #132038;
+    --tile-bg: #1e293b;
     --card-border: #283548;
     --accent: #38bdf8;
     --accent-warm: #f97316;
     --success: #22c55e;
     --danger: #ef4444;
     --text-primary: #f8fafc;
+    --text-body: #e2e8f0;
     --text-muted: #94a3b8;
     --radius-card: 12;
     --pad-card: 14;
@@ -23,11 +26,14 @@ std::string tokensVssBody() {
 @media (prefers-color-scheme: light) {
   @layer tokens {
     :root {
-      --surface: #f8fafc;
+      --surface: #f1f5f9;
       --card-bg: #ffffff;
+      --vss-card-bg: #eff6ff;
+      --tile-bg: #f8fafc;
       --card-border: #cbd5e1;
       --accent: #0284c7;
       --text-primary: #0f172a;
+      --text-body: #1e293b;
       --text-muted: #475569;
     }
   }
@@ -57,17 +63,57 @@ std::string lvglVssBody() {
       .text_color(var(--text-primary, #f8fafc));
     }
 
+    & Title {
+      .text_color(var(--text-primary, #f8fafc));
+    }
+
+    & Label {
+      .text_color(var(--text-body, #e2e8f0));
+    }
+
+    & Text {
+      .text_color(var(--text-body, #e2e8f0));
+    }
+
+    & Text.muted {
+      .text_color(var(--text-muted, #94a3b8));
+    }
+
+    & Label.muted {
+      .text_color(var(--text-muted, #94a3b8));
+    }
+  }
+
+  Card.tile-card {
+    .bg_color(var(--tile-bg, #1e293b));
+    .border_color(var(--card-border, #283548));
+    .border_width(1);
+    .radius(10);
+    .pad_all(12);
+
+    & Heading {
+      .text_color(var(--text-primary, #f8fafc));
+    }
+
     & Text.muted {
       .text_color(var(--text-muted, #94a3b8));
     }
   }
 
   Card.vss-showcase-card {
-    .bg_color(#132038);
+    .bg_color(var(--vss-card-bg, #132038));
     .border_width(2);
     .border_color(var(--accent, #38bdf8));
     .radius(14);
     .pad_all(16);
+
+    & Heading {
+      .text_color(var(--text-primary, #f8fafc));
+    }
+
+    & Text.muted {
+      .text_color(var(--text-muted, #94a3b8));
+    }
   }
 
   Badge.accent-pill {
@@ -120,79 +166,9 @@ std::string staticRouteVml(std::string_view routePath) {
         <Heading level="3">Heading Level 3 (18px)</Heading>
         <Heading level="4">Heading Level 4 (16px)</Heading>
         <Divider/>
-        <Text style=".text_font(14).text_color(#e2e8f0)">Body copy at 14px with crisp UTF-8 wrapping across embedded, kiosk, and automotive displays.</Text>
-        <Label style=".text_font(12).text_color(#38bdf8).text_letter_space(2)">TRACKED CAPTION | 12PX TELEMETRY READOUT</Label>
-        <Label style=".text_font(10).text_color(#94a3b8)">Compact 10px status label for 360x360 round wearables and 480x320 TFT panels.</Label>
-      </Card>
-    </VStack>
-  </body>
-</vml>)VML";
-    }
-
-    if (routePath == "/buttons") {
-        return R"VML(<!doctype lvgl+vml>
-<vml>
-  <head>
-    <title>Buttons, Menus &amp; Actions</title>
-    <link rel="stylesheet" type="text/lvgl+vss" href="/styles/lvgl.vss"/>
-  </head>
-  <body>
-    <VStack class="page" spacing="12">
-      <Card class="hero-card">
-        <Heading level="2">Buttons, Menus &amp; Actions</Heading>
-        <Text class="muted">Native lv_button variants, semantic roles, disabled state, dropdown menus, and PascalCase Link elements.</Text>
-      </Card>
-      <Card class="hero-card">
-        <HStack spacing="10">
-          <Button id="btn-primary">Primary Action</Button>
-          <Button id="btn-tonal" variant="tonal">Tonal Action</Button>
-          <Button id="btn-outlined" variant="outlined">Outlined</Button>
-          <Button id="btn-plain" variant="plain">Plain</Button>
-          <Button id="btn-danger" role="destructive">Emergency Stop</Button>
-          <Button id="btn-disabled" disabled="true">Locked</Button>
-        </HStack>
-        <Divider/>
-        <HStack spacing="12">
-          <Dropdown id="mode-menu" options="Normal,Eco,Sport,Track,Diagnostic" selected="0"/>
-          <Link href="/navigation">Jump to Navigation Stack</Link>
-          <Badge class="accent-pill">LVGL 9.6</Badge>
-        </HStack>
-      </Card>
-    </VStack>
-  </body>
-</vml>)VML";
-    }
-
-    if (routePath == "/forms") {
-        return R"VML(<!doctype lvgl+vml>
-<vml>
-  <head>
-    <title>Forms &amp; Controls</title>
-    <link rel="stylesheet" type="text/lvgl+vss" href="/styles/lvgl.vss"/>
-  </head>
-  <body>
-    <VStack class="page" spacing="12">
-      <Card class="hero-card">
-        <Heading level="2">Forms &amp; Controls</Heading>
-        <Text class="muted">Bidirectional LVGL 9 input controls synchronizing ControlState via EditControl.</Text>
-      </Card>
-      <Card class="hero-card">
-        <HStack spacing="14">
-          <TextField id="device-name" value="kiosk-lobby-01" placeholder="Device Hostname"/>
-          <TextField id="pin-code" value="4821" password="true" placeholder="PIN"/>
-        </HStack>
-        <TextArea id="notes" value="Factory calibration verified." placeholder="Operator notes"/>
-        <HStack spacing="16">
-          <Switch id="hvac-switch" isOn="true"/>
-          <Checkbox id="telemetry-cb" checked="true" label="Stream CAN Telemetry"/>
-          <Spinbox id="temp-spin" value="22" min="16" max="30" digits="2"/>
-        </HStack>
-        <HStack spacing="16">
-          <Slider id="brightness-slider" value="72" in="0...100"/>
-          <Arc id="fan-arc" value="65" min="0" max="100" style=".arc_color(#38bdf8).arc_width(10)"/>
-          <Roller id="zone-roller" options="Zone A,Zone B,Zone C,Lobby" selected="1"/>
-        </HStack>
-        <Calendar id="maint-cal" year="2026" month="12" day="13"/>
+        <Text style=".text_font(16)">Body copy at 16px with crisp UTF-8 wrapping across embedded, kiosk, automotive, and HiDPI desktop displays.</Text>
+        <Label style=".text_font(14).text_color(#0284c7).text_letter_space(2)">TRACKED CAPTION | 14PX TELEMETRY READOUT</Label>
+        <Label class="muted" style=".text_font(12)">Compact 12px status label for 360x360 round wearables and 480x320 TFT panels.</Label>
       </Card>
     </VStack>
   </body>
@@ -216,7 +192,7 @@ std::string staticRouteVml(std::string_view routePath) {
         <Label>Firmware Flash Progress (68%)</Label>
         <Bar id="flash-bar" value="68" min="0" max="100" style=".indicator_color(#38bdf8)"/>
         <Label>Battery State of Charge (84%)</Label>
-        <ProgressView id="soc-bar" value="84" min="0" max="100" style=".indicator_color(#22c55e)"/>
+        <ProgressView id="soc-bar" value="0.84" min="0" max="1" style=".indicator_color(#22c55e)"/>
         <HStack spacing="18">
           <Spinner id="busy-spinner"/>
           <Arc id="rpm-gauge" value="78" min="0" max="100" interactive="false" style=".arc_color(#f97316).arc_width(12)"/>
@@ -247,71 +223,36 @@ std::string staticRouteVml(std::string_view routePath) {
     <VStack class="page" spacing="12">
       <Card class="hero-card">
         <Heading level="2">Layout &amp; Grids</Heading>
-        <Text class="muted">LVGL Flex &amp; Grid containers: VStack, HStack, ZStack, Grid, Card, GroupBox, Section, Spacer, Divider.</Text>
+        <Text class="muted">Native LVGL Flex &amp; Grid containers: VStack, HStack, ZStack, Grid (columns="3"), Card, GroupBox, Section, Spacer, Divider.</Text>
       </Card>
-      <Grid spacing="10">
-        <Card style=".width(210).bg_color(#1e293b).pad_all(12).radius(10)">
+      <Grid columns="3" spacing="10">
+        <Card class="tile-card">
           <Heading level="3">Tile 1</Heading>
-          <Text class="muted">Flex wrap grid tile</Text>
+          <Text class="muted">Native LV_LAYOUT_GRID cell (0,0)</Text>
         </Card>
-        <Card style=".width(210).bg_color(#1e293b).pad_all(12).radius(10)">
+        <Card class="tile-card">
           <Heading level="3">Tile 2</Heading>
-          <Text class="muted">Zero-CSS manual layout</Text>
+          <Text class="muted">Equal fractional fr(1) columns</Text>
         </Card>
-        <Card style=".width(210).bg_color(#1e293b).pad_all(12).radius(10)">
+        <Card class="tile-card">
           <Heading level="3">Tile 3</Heading>
           <Text class="muted">Measured via lv_obj_get_coords</Text>
         </Card>
       </Grid>
       <GroupBox title="GroupBox Container">
-        <HStack spacing="10" style=".width(100%)">
+        <HStack spacing="10" wrap="false" style=".width(100%)">
           <Badge color="#0ea5e9">Leading</Badge>
           <Spacer/>
           <Badge color="#6366f1">Trailing</Badge>
         </HStack>
         <Divider/>
         <Section>
-          <ZStack style=".width(160).height(44)">
-            <RoundedRectangle width="160" height="44" cornerRadius="10" fill="#1d4ed8"/>
+          <ZStack style=".width(180).height(44)">
+            <RoundedRectangle width="180" height="44" cornerRadius="10" fill="#1d4ed8"/>
             <Label style=".align(.center).text_color(#ffffff)">ZStack Overlay</Label>
           </ZStack>
         </Section>
       </GroupBox>
-    </VStack>
-  </body>
-</vml>)VML";
-    }
-
-    if (routePath == "/collections") {
-        return R"VML(<!doctype lvgl+vml>
-<vml>
-  <head>
-    <title>Lists, Tables &amp; Collections</title>
-    <link rel="stylesheet" type="text/lvgl+vss" href="/styles/lvgl.vss"/>
-  </head>
-  <body>
-    <VStack class="page" spacing="12">
-      <Card class="hero-card">
-        <Heading level="2">Lists, Tables &amp; Collections</Heading>
-        <Text class="muted">Native lv_table telemetry grid, interactive ListItem rows, and TabView segments.</Text>
-      </Card>
-      <Card class="hero-card">
-        <Table id="sensor-table" headers="Node,Bus,Temp,Status" data="MCU-01,SPI0,42C,OK;HMI-02,I2C1,38C,OK;BMS-03,CAN0,35C,OK"/>
-      </Card>
-      <TabView id="collection-tabs">
-        <Tab title="Sensors">
-          <List>
-            <ListItem id="item-1"><Label>IMU-6050 Accelerometer | 100 Hz</Label></ListItem>
-            <ListItem id="item-2"><Label>BME-280 Environmental | 2 Hz</Label></ListItem>
-          </List>
-        </Tab>
-        <Tab title="Actuators">
-          <List>
-            <ListItem id="item-3"><Label>PWM Fan Controller | 65%</Label></ListItem>
-            <ListItem id="item-4"><Label>Haptic Linear Resonant Driver</Label></ListItem>
-          </List>
-        </Tab>
-      </TabView>
     </VStack>
   </body>
 </vml>)VML";
@@ -328,7 +269,7 @@ std::string staticRouteVml(std::string_view routePath) {
     <VStack class="page" spacing="12">
       <Card class="hero-card">
         <Heading level="2">Graphics, Shapes &amp; Charts</Heading>
-        <Text class="muted">Native LVGL Chart series, Scale ticks, Line vectors, Canvas, and geometric shape primitives.</Text>
+        <Text class="muted">Native LVGL Chart series, Scale ticks, Line vectors, live lv_canvas waveform drawing, and geometric primitives.</Text>
       </Card>
       <Card class="hero-card">
         <HStack spacing="12">
@@ -343,36 +284,7 @@ std::string staticRouteVml(std::string_view routePath) {
           <Chart id="load-chart" type="bar" min="0" max="100" color="#22c55e" points="40,65,55,80,72,91"/>
         </HStack>
         <Scale id="speed-scale" mode="horizontal" min="0" max="120" ticks="25" majorEvery="5"/>
-        <Canvas width="200" height="54"/>
-      </Card>
-    </VStack>
-  </body>
-</vml>)VML";
-    }
-
-    if (routePath == "/animations") {
-        return R"VML(<!doctype lvgl+vml>
-<vml>
-  <head>
-    <title>Motion &amp; Animations</title>
-    <link rel="stylesheet" type="text/lvgl+vss" href="/styles/lvgl.vss"/>
-  </head>
-  <body>
-    <VStack class="page" spacing="12">
-      <Card class="hero-card">
-        <Heading level="2">Motion &amp; Reduced-Motion Sync</Heading>
-        <Text class="muted">LVGL style transition durations (`anim_time`) and spinners automatically respect system `reduced-motion`.</Text>
-      </Card>
-      <Card class="hero-card">
-        <HStack spacing="16">
-          <Spinner style=".anim_time(900)"/>
-          <Arc value="74" min="0" max="100" interactive="false" style=".arc_color(#a855f7).anim_time(250)"/>
-          <RoundedRectangle width="120" height="44" cornerRadius="12" fill="#0ea5e9" style=".anim_time(200)"/>
-        </HStack>
-        <HStack spacing="12">
-          <Button id="toggle-reduced-motion">Toggle Reduced Motion</Button>
-          <Badge color="#a855f7">60 FPS Software Draw</Badge>
-        </HStack>
+        <Canvas width="280" height="84"/>
       </Card>
     </VStack>
   </body>
@@ -390,7 +302,7 @@ std::string staticRouteVml(std::string_view routePath) {
     <VStack class="page" spacing="12">
       <Card class="hero-card">
         <Heading level="2">Images &amp; AsyncImage Phase Slots</Heading>
-        <Text class="muted">Bounded LRU FyreImageLoader supporting PNG/BMP/data-URI/procedural buffers with pixel downsampling caps.</Text>
+        <Text class="muted">Bounded LRU FyreImageLoader supporting PNG/BMP/data-URI/procedural buffers with off-thread async network decoding.</Text>
       </Card>
       <Card class="hero-card">
         <HStack spacing="12">
@@ -431,7 +343,7 @@ std::string staticRouteVml(std::string_view routePath) {
     <VStack class="page" spacing="12">
       <Card class="hero-card">
         <Heading level="2">Navigation Stack, Modals &amp; FIFO Dialogs</Heading>
-        <Text class="muted">16-entry LRU frozen snapshots, goHistory clamped +-1024, distinct sheet vs fullScreenCover, and lv_msgbox dialogs.</Text>
+        <Text class="muted">16-entry LRU frozen snapshots, goHistory clamped +-1024, distinct Sheet vs FullScreenCover on lv_layer_top, and backdrop-modal lv_msgbox dialogs.</Text>
       </Card>
       <Card class="hero-card">
         <HStack spacing="10">
@@ -439,7 +351,11 @@ std::string staticRouteVml(std::string_view routePath) {
           <NavigationLink href="/navigation/detail-2">Push Detail #2</NavigationLink>
           <Button id="nav-alert">Trigger Alert</Button>
           <Button id="nav-confirm" variant="tonal">Trigger Confirm</Button>
+          <Button id="nav-prompt" variant="outlined">Trigger Prompt</Button>
+          <Button id="nav-sheet" variant="outlined">Open Sheet</Button>
+          <Button id="nav-cover" variant="outlined">Open FullScreenCover</Button>
         </HStack>
+        <Label id="nav-status" class="muted">Last dialog/modal: none</Label>
       </Card>
     </VStack>
   </body>
@@ -499,13 +415,13 @@ std::string staticRouteVml(std::string_view routePath) {
     <VStack template="disconnected" presentation="overlay" style=".pad_all(14)">
       <Heading level="3">Offline Mode</Heading>
       <Text context="errorMessage">Network unreachable.</Text>
-      <HStack spacing="8"><Button action="retry">Retry</Button><Button action="back">Dismiss</Button></HStack>
+      <HStack spacing="8"><Button action="retry">Retry</Button><Button action="back" variant="outlined">Dismiss</Button></HStack>
     </VStack>
     <VStack template="error" presentation="replace" style=".pad_all(14)">
       <Heading level="3">Route Unavailable</Heading>
       <Text context="statusCode">503</Text>
       <Text context="failedURL">https://fyre.local/offline-503</Text>
-      <HStack spacing="8"><Button action="retry">Retry</Button><Button action="reload">Reload</Button><Button action="back">Back</Button></HStack>
+      <HStack spacing="8"><Button action="retry">Retry</Button><Button action="reload" variant="tonal">Reload</Button><Button action="back" variant="outlined">Back</Button></HStack>
     </VStack>
   </head>
   <body>
@@ -553,7 +469,7 @@ std::string staticRouteVml(std::string_view routePath) {
           <Label>FYRE-MOD-001, FYRE-MOD-002, FYRE-MOD-003 isolated</Label>
         </VStack>
         <Slider value="NaN" min="100" max="10"/>
-        <Link href="javascript:alert(1)">Sanitized Unsafe Link (FYRE-ATTR-001)</Link>
+        <Link id="unsafe-link" href="javascript:alert(1)">Sanitized Unsafe Link (FYRE-ATTR-001)</Link>
         <ExplodingWidget/>
         <Label role="status" aria-label="Accessible Status" aria-hint="Verified" aria-valuenow="50" aria-valuemin="0" aria-valuemax="100" aria-valuetext="50 percent" aria-live="polite">WAI-ARIA 13-attribute node intact after faults</Label>
       </Card>

@@ -3,13 +3,18 @@
 #include "fyre/lvgl/capabilities.h"
 #include "fyre/lvgl/diagnostics.h"
 
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
+#include <functional>
 #include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -27,7 +32,8 @@ struct DecodedImageBuffer {
     std::vector<uint8_t> argb8888; // BGRA byte order matching LV_COLOR_FORMAT_ARGB8888
 };
 
-// Bounded LRU image loader with downsampling cap and inline/procedural/PNG/BMP/data-URI support (`SPEC.md` §10.2).
+// Bounded LRU image loader with downsampling cap, instant procedural/data-URI decoding,
+// and off-thread background worker for network/disk fetches (`SPEC.md` §10.2).
 class FyreImageLoader {
 public:
     static constexpr size_t kMaxCacheEntries = 64;
@@ -35,19 +41,43 @@ public:
     static constexpr uint32_t kDefaultMaxDimension = 4096;
     static constexpr uint32_t kLowMemMaxDimension = 1024;
 
+    using AsyncLoadCallback = std::function<void(std::shared_ptr<const DecodedImageBuffer>)>;
+
     explicit FyreImageLoader(uint32_t maxDimension = kDefaultMaxDimension);
+    ~FyreImageLoader();
+
+    FyreImageLoader(const FyreImageLoader&) = delete;
+    FyreImageLoader& operator=(const FyreImageLoader&) = delete;
 
     void setMaxDimension(uint32_t maxDim) noexcept { m_maxDimension = maxDim; }
     [[nodiscard]] uint32_t maxDimension() const noexcept { return m_maxDimension; }
     void setFetcher(std::shared_ptr<FyreImageResourceFetcher> fetcher);
     void setAssetBaseDir(std::string dir);
 
-    // Loads & caches an image (supports `fyre://aurora|sunset|emerald|brand`, `data:image/...`,
-    // local files, or injectable FyreImageResourceFetcher).
+    // Synchronous load & cache (used for instant procedural/data-URI/headless renders and tests).
     [[nodiscard]] std::shared_ptr<const DecodedImageBuffer> load(
         std::string_view rawUrl,
         FyreDiagnostics* diag = nullptr,
         std::string_view nodeSummary = {});
+
+    // Non-blocking lookup: returns cached/instant procedural/data-URI result without touching network/disk.
+    // Returns true in `outIsInstant` if resolved immediately (even if procedural URL is known broken).
+    [[nodiscard]] std::shared_ptr<const DecodedImageBuffer> tryLoadInstant(
+        std::string_view rawUrl,
+        bool& outIsInstant,
+        FyreDiagnostics* diag = nullptr,
+        std::string_view nodeSummary = {});
+
+    // Schedules off-thread network/disk fetch + decode; completion callback runs on main thread
+    // when `pollAsyncCompletions()` is called.
+    void loadAsync(
+        std::string_view rawUrl,
+        AsyncLoadCallback onComplete,
+        FyreDiagnostics* diag = nullptr,
+        std::string_view nodeSummary = {});
+
+    // Drains completed background image loads on the UI thread (returns count processed).
+    size_t pollAsyncCompletions();
 
     void clearCache();
     [[nodiscard]] size_t cacheSize() const;
@@ -64,7 +94,22 @@ private:
         std::shared_ptr<const DecodedImageBuffer> buffer;
     };
 
+    struct AsyncRequest {
+        std::string key;
+        AsyncLoadCallback callback;
+    };
+
+    struct AsyncCompletion {
+        std::shared_ptr<const DecodedImageBuffer> buffer;
+        AsyncLoadCallback callback;
+    };
+
     std::optional<DecodedImageBuffer> generateProcedural(std::string_view uri) const;
+    std::shared_ptr<const DecodedImageBuffer> lookupCacheLocked(const std::string& key);
+    void insertCacheLocked(const std::string& key, const std::shared_ptr<const DecodedImageBuffer>& buf);
+    std::optional<DecodedImageBuffer> decodeSlowSource(const std::string& key);
+    void ensureWorkerStartedLocked();
+    void workerLoop();
 
     mutable std::mutex m_mutex;
     uint32_t m_maxDimension;
@@ -72,6 +117,14 @@ private:
     std::shared_ptr<FyreImageResourceFetcher> m_fetcher;
     std::list<CacheItem> m_lruList;
     std::unordered_map<std::string, std::list<CacheItem>::iterator> m_lruIndex;
+
+    std::mutex m_workerMutex;
+    std::condition_variable m_workerCv;
+    std::deque<AsyncRequest> m_pendingRequests;
+    std::deque<AsyncCompletion> m_completedResults;
+    std::thread m_workerThread;
+    bool m_stopWorker = false;
+    bool m_workerStarted = false;
 };
 
 } // namespace fyre::lvgl
