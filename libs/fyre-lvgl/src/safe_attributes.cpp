@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <limits>
 #include <unordered_map>
+#include <vector>
 
 namespace fyre::lvgl {
 
@@ -34,7 +35,6 @@ bool parseStrictDecimalDouble(std::string_view raw, double& out) {
     if (s.empty()) {
         return false;
     }
-    // Reject hex floats (0x...) and non-decimal tokens like NaN/Inf explicitly
     const std::string lower = toLowerAscii(s);
     if (lower.find("0x") != std::string::npos
         || lower.find("nan") != std::string::npos
@@ -58,7 +58,19 @@ uint32_t clampByte(double v) {
     return static_cast<uint32_t>(std::lround(v));
 }
 
-// Strict RFC 8259 JSON validator (iterative depth-capped, rejects NaN/Infinity/trailing garbage).
+bool hasDotAuthorityInCustomScheme(std::string_view sanitizedUrl) noexcept {
+    const size_t sep = sanitizedUrl.find("://");
+    if (sep == std::string_view::npos) {
+        return false;
+    }
+    const std::string_view rest = sanitizedUrl.substr(sep + 3u);
+    const size_t authEnd = rest.find_first_of("/?#");
+    const std::string_view authority =
+        (authEnd == std::string_view::npos) ? rest : rest.substr(0, authEnd);
+    return authority == "." || authority == "..";
+}
+
+// Strict RFC 8259 JSON validator (depth-capped, rejects NaN/Infinity/trailing garbage).
 class StrictJsonValidator {
 public:
     explicit StrictJsonValidator(std::string_view s) : m_s(s) {}
@@ -415,69 +427,25 @@ bool SafeAttributes::parseExplicitBool(
 
 std::optional<std::string> SafeAttributes::sanitizeUrl(
     std::optional<std::string_view> raw,
-    bool allowDataScheme,
-    bool allowLocalAsset,
+    bridge::UrlContext context,
     FyreDiagnostics* diag,
     std::string_view nodeSummary) {
     if (!raw.has_value()) {
         return std::nullopt;
     }
-    const std::string_view trimmed = trimAscii(*raw);
-    if (trimmed.empty()) {
-        return std::nullopt;
-    }
-
-    auto reject = [&](std::string_view reason) -> std::optional<std::string> {
+    const auto sanitized = bridge::sanitizeUrl(*raw, context);
+    if (!sanitized.has_value() || hasDotAuthorityInCustomScheme(*sanitized)) {
         if (diag != nullptr) {
             diag->emit(
                 DiagnosticSeverity::Warning,
                 DiagnosticCategory::Attribute,
                 DiagCode::kAttrInvalid,
-                std::string("Rejected unsafe URL '") + std::string(trimmed) + "': " + std::string(reason),
+                "Rejected unsafe URL '" + std::string(*raw) + "'",
                 nodeSummary);
         }
         return std::nullopt;
-    };
-
-    for (unsigned char c : trimmed) {
-        if (c < 0x20u || c == 0x7Fu || c == '\\') {
-            return reject("contains control characters or backslash");
-        }
     }
-    const std::string lower = toLowerAscii(trimmed);
-    if (lower.find("%00") != std::string::npos || lower.find("%5c") != std::string::npos) {
-        return reject("contains encoded null byte or backslash");
-    }
-    if (lower.find("/../") != std::string::npos
-        || lower.ends_with("/..")
-        || lower.starts_with("../")
-        || lower == "..") {
-        return reject("contains dot-segment path traversal");
-    }
-
-    const size_t colon = lower.find(':');
-    if (colon != std::string::npos) {
-        const std::string_view scheme(lower.data(), colon);
-        if (scheme == "http" || scheme == "https" || scheme == "fyre") {
-            return std::string(trimmed);
-        }
-        if (scheme == "data") {
-            if (allowDataScheme) {
-                return std::string(trimmed);
-            }
-            return reject("data: scheme is not allowed in this context");
-        }
-        if (scheme == "javascript" || scheme == "vbscript" || scheme == "file") {
-            return reject("forbidden URL scheme");
-        }
-        return reject("unsupported URL scheme");
-    }
-
-    // Relative path or local asset
-    if (allowLocalAsset || trimmed.starts_with('/')) {
-        return std::string(trimmed);
-    }
-    return reject("relative URL not permitted here");
+    return sanitized;
 }
 
 bool SafeAttributes::validateCustomEventJson(
@@ -491,7 +459,7 @@ bool SafeAttributes::validateCustomEventJson(
                 DiagnosticSeverity::Warning,
                 DiagnosticCategory::Event,
                 DiagCode::kEvtInvalidJson,
-                "CustomEvent / AttributeMutation detail JSON is malformed or contains non-finite numbers",
+                "CustomEvent detail JSON is malformed or contains non-finite numbers",
                 nodeSummary);
         }
         return false;

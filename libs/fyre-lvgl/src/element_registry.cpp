@@ -1,17 +1,43 @@
 #include "fyre/lvgl/element_registry.h"
 
 #include "fyre/lvgl/node_store.h"
+#include "fyre/lvgl/profile.h"
 
 #include <lvgl.h>
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <exception>
 #include <unordered_set>
 
 namespace fyre::lvgl {
 
 namespace {
+
+std::string jsonEscape(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (c < 0x20u) {
+                char buf[8];
+                std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                out += buf;
+            } else {
+                out.push_back(static_cast<char>(c));
+            }
+            break;
+        }
+    }
+    return out;
+}
 
 std::string toLowerAscii(std::string_view s) {
     std::string out(s);
@@ -109,11 +135,9 @@ FyreElementRegistry::FyreElementRegistry() {
 }
 
 bool FyreElementRegistry::isReservedEnvelopeTag(std::string_view tagName) noexcept {
-    // SPEC.md §3.2: ONLY the 8 exact lowercase VML Core envelope tags are reserved.
+    // SPEC.md §3.2: Exact lowercase VML 2.1 Core reserved envelope tags ONLY.
     // PascalCase <Link> and <Title> are valid dialect elements!
-    return tagName == "vml" || tagName == "head" || tagName == "body"
-        || tagName == "script" || tagName == "style" || tagName == "link"
-        || tagName == "title" || tagName == "meta";
+    return bridge::isReservedEnvelopeTag(tagName);
 }
 
 bool FyreElementRegistry::isValidDialectTagName(std::string_view tagName) noexcept {
@@ -219,7 +243,7 @@ void FyreElementRegistry::registerBuiltInElements() {
             return obj;
         });
 
-    add(makeSpec("List", {"selection", "style", "class"}, false, S::Selection, "list"),
+    add(makeSpec("List", {"style", "class"}, false, S::None, "list"),
         [](const ViewBuildContext& ctx) {
             lv_obj_t* obj = makeFlexContainer(ctx.parentObj, LV_FLEX_FLOW_COLUMN, 6, 6);
             lv_obj_set_width(obj, lv_pct(100));
@@ -273,14 +297,14 @@ void FyreElementRegistry::registerBuiltInElements() {
             return obj;
         });
 
-    add(makeSpec("NavigationStack", {"title", "style", "class"}, false, S::None, "navigation"),
+    add(makeSpec("NavigationStack", {"style", "class"}, false, S::None, "navigation"),
         [](const ViewBuildContext& ctx) {
             lv_obj_t* obj = makeFlexContainer(ctx.parentObj, LV_FLEX_FLOW_COLUMN, 8, 8);
             lv_obj_set_width(obj, lv_pct(100));
             return obj;
         });
 
-    add(makeSpec("NavigationLink", {"href", "destination", "presentation", "style", "class"}, false, S::None, "link", {}, false, {}, {}, {"activate"}),
+    add(makeSpec("NavigationLink", {"href", "destination", "presentation", "title", "style", "class"}, false, S::None, "link", {}, false, {}, {}, {"activate"}),
         [](const ViewBuildContext& ctx) {
             lv_obj_t* btn = lv_button_create(ctx.parentObj);
             lv_obj_set_style_bg_color(btn, lv_color_hex(0x1D4ED8), LV_PART_MAIN);
@@ -514,7 +538,7 @@ void FyreElementRegistry::registerBuiltInElements() {
             return chart;
         });
 
-    add(makeSpec("Table", {"columns", "rows", "headers", "data", "style", "class"}, false, S::Selection, "table"),
+    add(makeSpec("Table", {"headers", "data", "style", "class"}, false, S::None, "table"),
         [](const ViewBuildContext& ctx) {
             lv_obj_t* tbl = lv_table_create(ctx.parentObj);
             lv_obj_set_width(tbl, lv_pct(100));
@@ -926,12 +950,12 @@ std::string FyreElementRegistry::invokeFunction(
     }
     if (!fn) {
         return std::string(R"({"ok":false,"error":"unregistered native function: )")
-            + std::string(name) + "\"}";
+            + jsonEscape(name) + "\"}";
     }
     try {
         return fn(tabId, nodeId, argumentJson);
     } catch (const std::exception& ex) {
-        return std::string(R"({"ok":false,"error":")") + ex.what() + "\"}";
+        return std::string(R"({"ok":false,"error":")") + jsonEscape(ex.what()) + "\"}";
     } catch (...) {
         return R"({"ok":false,"error":"native function threw unknown exception"})";
     }
@@ -944,12 +968,12 @@ std::string FyreElementRegistry::invokeCapability(
     auto provider = capability(capabilityId);
     if (!provider) {
         return std::string(R"({"ok":false,"error":"unregistered capability: )")
-            + std::string(capabilityId) + "\"}";
+            + jsonEscape(capabilityId) + "\"}";
     }
     try {
         return provider->invoke(method, payloadJson);
     } catch (const std::exception& ex) {
-        return std::string(R"({"ok":false,"error":")") + ex.what() + "\"}";
+        return std::string(R"({"ok":false,"error":")") + jsonEscape(ex.what()) + "\"}";
     } catch (...) {
         return R"({"ok":false,"error":"capability threw unknown exception"})";
     }
@@ -958,9 +982,9 @@ std::string FyreElementRegistry::invokeCapability(
 bridge::DialectManifest FyreElementRegistry::buildDialectManifest() const {
     std::lock_guard<std::mutex> lock(m_mutex);
     bridge::DialectManifest manifest;
-    manifest.dialect = std::string(bridge::kDialectName);
-    manifest.contentType = std::string(bridge::kVmlMediaType);
-    manifest.vssMediaType = std::string(bridge::kVssMediaType);
+    manifest.dialect = std::string(kDialectName);
+    manifest.contentType = std::string(kVmlMediaType);
+    manifest.vssMediaType = std::string(kVssMediaType);
 
     manifest.elements.reserve(m_elementOrder.size());
     for (const std::string& tag : m_elementOrder) {

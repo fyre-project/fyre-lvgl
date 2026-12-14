@@ -5,6 +5,15 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${ROOT_DIR}/build-release"
 STARTER_BUILD_DIR="${ROOT_DIR}/build-starter-release"
 
+list_defined_symbols() {
+    local target="$1"
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        nm -gU "${target}" 2>/dev/null || true
+    else
+        nm --defined-only -g "${target}" 2>/dev/null || nm -g "${target}" 2>/dev/null || true
+    fi
+}
+
 echo "=== [1/6] Configuring Release build (${BUILD_DIR}) ==="
 cmake -S "${ROOT_DIR}" -B "${BUILD_DIR}" -G Ninja -DCMAKE_BUILD_TYPE=Release
 
@@ -61,7 +70,7 @@ for BIN in "${APP_BIN}" "${STARTER_BIN}"; do
         echo "${LINK_OUT}" | grep -E "${FORBIDDEN_LIBS}"
         exit 1
     fi
-    if nm -gU "${BIN}" 2>/dev/null | grep -E "FyreLocationCapability|FyreMotionCapability|FyreNotificationsCapability" >/dev/null 2>&1; then
+    if list_defined_symbols "${BIN}" | grep -E "FyreLocationCapability|FyreMotionCapability|FyreNotificationsCapability" >/dev/null 2>&1; then
         echo "FAIL: ${BIN} statically linked opt-in privacy capability symbols!"
         exit 1
     fi
@@ -69,8 +78,8 @@ done
 echo "PASS: FyreLvglShowcase and FyreStarter have 0 privacy/opt-in library or symbol linkage."
 
 FORBIDDEN_DX_SYMBOLS="FyreDiagnosticsOverlay|FyreNodeHighlightOverlay|DevToolsServer"
-if nm -gU "${APP_BIN}" 2>/dev/null | grep -E "${FORBIDDEN_DX_SYMBOLS}" >/dev/null 2>&1 \
-   || nm -gU "${STARTER_BIN}" 2>/dev/null | grep -E "${FORBIDDEN_DX_SYMBOLS}" >/dev/null 2>&1 \
+if list_defined_symbols "${APP_BIN}" | grep -E "${FORBIDDEN_DX_SYMBOLS}" >/dev/null 2>&1 \
+   || list_defined_symbols "${STARTER_BIN}" | grep -E "${FORBIDDEN_DX_SYMBOLS}" >/dev/null 2>&1 \
    || nm "${CORE_LIB}" 2>/dev/null | grep -E "${FORBIDDEN_DX_SYMBOLS}" >/dev/null 2>&1; then
     echo "FAIL: Release build contains stripped debug-only DevTools / overlay symbols!"
     nm "${CORE_LIB}" 2>/dev/null | grep -E "${FORBIDDEN_DX_SYMBOLS}" || true

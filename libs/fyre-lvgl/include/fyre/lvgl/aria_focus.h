@@ -1,6 +1,6 @@
 #pragma once
 
-#include "fyre/bridge/types.h"
+#include "fyre/bridge/types.hpp"
 #include "fyre/lvgl/diagnostics.h"
 #include "fyre/lvgl/node_store.h"
 

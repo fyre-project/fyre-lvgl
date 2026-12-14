@@ -1,7 +1,7 @@
 #pragma once
 
-#include "fyre/bridge/engine_host.h"
-#include "fyre/bridge/types.h"
+#include "fyre/bridge/engine_host.hpp"
+#include "fyre/bridge/types.hpp"
 #include "fyre/lvgl/diagnostics.h"
 #include "fyre/lvgl/lifecycle.h"
 #include "fyre/lvgl/lvgl_reconciler.h"
@@ -14,6 +14,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 
 struct _lv_obj_t;
 typedef struct _lv_obj_t lv_obj_t;
@@ -34,6 +35,7 @@ struct ErrorBannerState {
 
 // Per-tab session state owning FyreNodeStore, NavigationCoordinator, LvglReconciler,
 // FIFO pendingDialogs, ConnectionState, modals, and lifecycle presentation (`SPEC.md` §4.1 & §9).
+// Strictly unidirectional: user interactions flow upward via EditControl/Activate/CustomEvent ONLY.
 class FyreTabSession {
 public:
     FyreTabSession(FyreEngine& engine, bridge::TabId tabId);
@@ -56,6 +58,8 @@ public:
     void setOnNavigationCallback(std::function<void(const bridge::NavigationEvent&)> cb);
     void setDarkMode(bool darkMode);
     void setDisplayScaleFactor(double scaleFactor) noexcept { m_scaleFactor = scaleFactor; }
+    void setSafeAreaInsets(const bridge::CSSEnv& env);
+    [[nodiscard]] const bridge::CSSEnv& cssEnv() const noexcept { return m_cssEnv; }
 
     void navigate(std::string_view url);
     void reload();
@@ -70,7 +74,8 @@ public:
     void dismissSheet(bool async = false);
     void dismissFullScreenCover(bool async = false);
 
-    // User input dispatch (with frozen-snapshot suppression FYRE-EVT-002 & JSON check FYRE-EVT-001).
+    // Strictly unidirectional upward input dispatch (with frozen-snapshot suppression FYRE-EVT-002
+    // and strict RFC 8259 JSON validation FYRE-EVT-001).
     void dispatchActivate(bridge::NodeId nodeId);
     void dispatchEditControl(bridge::NodeId nodeId, const bridge::ControlState& state);
     void dispatchKey(
@@ -85,11 +90,6 @@ public:
     bool dispatchCustomEvent(
         bridge::NodeId nodeId,
         std::string name,
-        std::optional<std::string> detailJson = std::nullopt);
-    bool mutateBoundAttribute(
-        bridge::NodeId nodeId,
-        std::string attrName,
-        std::optional<std::string> value,
         std::optional<std::string> detailJson = std::nullopt);
 
     // FIFO Pending Dialog Queue (`SPEC.md` §9.2)
@@ -146,13 +146,21 @@ public:
     void handleConnectionState(const bridge::ConnectionState& state);
 
 private:
+    struct CallbackToken {
+        std::weak_ptr<bool> alive;
+        FyreTabSession* session = nullptr;
+    };
+
+    void attachSafeClickCallback(lv_obj_t* btn, void (*handler)(FyreTabSession*));
+    void scheduleDeleteObject(lv_obj_t*& slot, bool async, bool isMsgbox = false);
+    void cancelAndFlushPendingAsyncDeletes();
     void dispatchInputGuarded(const bridge::InputEvent& ev, bridge::NodeId nodeId);
     std::string resolveNavigationUrl(std::string_view url) const;
     void presentActiveDialogOnLvgl();
     void dismissDialogWidget(bool async = false);
     void presentModalsOnLvgl();
     void dismissModalWidgets(bool async = false);
-    void updateLifecycleOverlay(bridge::LifecycleTemplateKind kind);
+    void updateLifecycleOverlay(bridge::LifecycleKind kind);
     void renderLifecycleOverlayOnLvgl();
     void clearLifecycleOverlay(bool async = false);
     void renderErrorBannerOnLvgl();
@@ -173,6 +181,9 @@ private:
     lv_obj_t* m_sheetModalObj = nullptr;
     lv_obj_t* m_coverModalObj = nullptr;
 
+    std::shared_ptr<bool> m_aliveToken = std::make_shared<bool>(true);
+    std::unordered_set<lv_obj_t*> m_pendingAsyncDeletes;
+
     std::function<void(const bridge::NavigationEvent&)> m_onNavigationCb;
     std::deque<bridge::DialogRequest> m_pendingDialogs;
     bridge::ConnectionState m_connectionState = bridge::ConnectionState::launch();
@@ -182,6 +193,8 @@ private:
     bool m_showingLifecycleReplace = false;
     std::optional<FyreNodeSnapshot> m_frozenSnapshot;
     double m_scaleFactor = 1.0;
+    bridge::CSSEnv m_cssEnv;
+    bool m_cssEnvDirty = true;
 };
 
 } // namespace fyre::lvgl

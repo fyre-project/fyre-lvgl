@@ -1,6 +1,44 @@
 #include "fyre/lvgl/engine.h"
 
+#include <cstdio>
+
 namespace fyre::lvgl {
+
+namespace {
+
+std::string jsonEscape(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (c < 0x20u) {
+                char buf[8];
+                std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                out += buf;
+            } else {
+                out.push_back(static_cast<char>(c));
+            }
+            break;
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+uint32_t FyreEngine::maxImageDimForProfile(const bridge::ClientProfile& profile) noexcept {
+    const auto target = profile.param("target");
+    if (target == "embedded" || target == "watch") {
+        return FyreImageLoader::kLowMemMaxDimension;
+    }
+    return FyreImageLoader::kDefaultMaxDimension;
+}
 
 FyreEngine::FyreEngine(
     std::unique_ptr<bridge::FyreEngineHost> host,
@@ -8,7 +46,16 @@ FyreEngine::FyreEngine(
     std::filesystem::path lifecycleCacheDir)
     : m_host(std::move(host))
     , m_profile(std::move(initialProfile))
+    , m_imageLoader(maxImageDimForProfile(m_profile))
     , m_lifecycleStore(std::move(lifecycleCacheDir)) {
+    m_lifecycleStore.setDiagnosticCallback([this](std::string_view code, std::string_view msg) {
+        m_diagnostics.emit(
+            DiagnosticSeverity::Warning,
+            DiagnosticCategory::Network,
+            code,
+            std::string(msg));
+    });
+
     // Register Tier-A built-in privacy-safe capabilities (Layer 2 Core — ZERO OS privacy frameworks!)
     (void)m_registry.registerCapability(std::make_shared<LvglClipboardCapability>());
     (void)m_registry.registerCapability(std::make_shared<LvglFilePickerCapability>());
@@ -25,9 +72,9 @@ FyreEngine::FyreEngine(
             for (auto& [tid, sess] : m_tabs) {
                 (void)tid;
                 if (!sess) continue;
-                const auto kind = sess->connectionState().kind;
-                if (kind == bridge::ConnectionStateKind::Disconnected
-                    || kind == bridge::ConnectionStateKind::Error) {
+                const auto tag = sess->connectionState().tag;
+                if (tag == bridge::ConnectionStateTag::Disconnected
+                    || tag == bridge::ConnectionStateTag::Error) {
                     sess->retryLastFailure();
                 }
             }
@@ -104,7 +151,6 @@ bridge::Status FyreEngine::start() {
 
     const bridge::DialectCapabilities caps = m_registry.buildDialectCapabilities();
     m_host->setDialectCapabilities(caps, [this](std::string_view stmt) -> bool {
-        // Pure, lock-free signature probe (`SPEC.md` §6.4)
         return m_modifierParser.probeSignature(stmt, [this](std::string_view name) {
             return m_registry.hasCustomModifier(name);
         });
@@ -135,6 +181,7 @@ void FyreEngine::shutdown() {
         }
     }
     m_tabs.clear();
+    m_fontRegistry.reclaimRetiredFonts();
     if (m_host) {
         m_host->setDelegate(nullptr);
         m_host->shutdown();
@@ -150,7 +197,6 @@ FyreTabSession* FyreEngine::createTab(std::string_view initialUrl) {
         return nullptr;
     }
 
-    // Create tab without initialUrl first so FyreTabSession is registered BEFORE navigation commits fire!
     bridge::TabId tabId = 0;
     if (m_host->createTab("", tabId) != bridge::Status::Ok) {
         return nullptr;
@@ -185,6 +231,7 @@ FyreTabSession* FyreEngine::tabSession(bridge::TabId tabId) {
 
 void FyreEngine::setClientProfile(bridge::ClientProfile profile) {
     m_profile = std::move(profile);
+    m_imageLoader.setMaxDimension(maxImageDimForProfile(m_profile));
     if (const auto cs = m_profile.param("color-scheme"); cs.has_value()) {
         if (*cs == "light") m_prefs.colorScheme = bridge::ColorScheme::Light;
         else if (*cs == "dark") m_prefs.colorScheme = bridge::ColorScheme::Dark;
@@ -239,7 +286,7 @@ void FyreEngine::setViewport(bridge::TabId tabId, bridge::ViewportMetrics metric
     }
 }
 
-void FyreEngine::setCssEnv(bridge::TabId tabId, const bridge::CssEnv& env) {
+void FyreEngine::setCssEnv(bridge::TabId tabId, const bridge::CSSEnv& env) {
     if (m_host) {
         m_host->setCssEnv(tabId, env);
     }
@@ -270,6 +317,7 @@ bool FyreEngine::handleDeepLink(bridge::TabId tabId, std::string_view incomingUr
 void FyreEngine::handleMemoryPressure(uint8_t level) {
     m_modifierParser.clearCache();
     m_imageLoader.clearCache();
+    m_fontRegistry.reclaimRetiredFonts();
     for (auto& [tid, sess] : m_tabs) {
         (void)tid;
         if (sess) {
@@ -282,31 +330,31 @@ void FyreEngine::handleMemoryPressure(uint8_t level) {
 }
 
 void FyreEngine::flushStorage() {
-    m_lifecycleStore.flushDiskCache(&m_diagnostics);
+    m_lifecycleStore.flushToDisk();
     if (m_host) {
         m_host->flushStorage();
     }
 }
 
-void FyreEngine::onRenderCommit(bridge::TabId tabId, const bridge::RenderCommit& commit) {
-    if (FyreTabSession* sess = tabSession(tabId)) {
+void FyreEngine::onRenderCommit(const bridge::RenderCommit& commit) {
+    if (FyreTabSession* sess = tabSession(commit.tabId)) {
         sess->handleRenderCommit(commit);
     }
 }
 
-void FyreEngine::onNavigation(bridge::TabId tabId, const bridge::NavigationEvent& event) {
-    if (FyreTabSession* sess = tabSession(tabId)) {
+void FyreEngine::onNavigationEvent(const bridge::NavigationEvent& event) {
+    if (FyreTabSession* sess = tabSession(event.tabId)) {
         sess->handleNavigation(event);
     }
 }
 
-void FyreEngine::onDialogRequest(bridge::TabId tabId, const bridge::DialogRequest& request) {
-    if (FyreTabSession* sess = tabSession(tabId)) {
+void FyreEngine::onDialogRequest(const bridge::DialogRequest& request) {
+    if (FyreTabSession* sess = tabSession(request.tabId)) {
         sess->handleDialogRequest(request);
     }
 }
 
-void FyreEngine::onConsole(bridge::TabId tabId, const bridge::ConsoleMessage& message) {
+void FyreEngine::onConsoleMessage(const bridge::ConsoleMessage& message) {
     DiagnosticSeverity sev = DiagnosticSeverity::Info;
     if (message.level == bridge::ConsoleLevel::Warning) sev = DiagnosticSeverity::Warning;
     else if (message.level == bridge::ConsoleLevel::Error) sev = DiagnosticSeverity::Error;
@@ -315,23 +363,52 @@ void FyreEngine::onConsole(bridge::TabId tabId, const bridge::ConsoleMessage& me
         DiagnosticCategory::Console,
         DiagCode::kConsole,
         message.message,
-        "tab#" + std::to_string(tabId));
+        "console");
 }
 
-void FyreEngine::onNavigationFailure(bridge::TabId tabId, const bridge::NavigationFailure& failure) {
-    if (FyreTabSession* sess = tabSession(tabId)) {
+void FyreEngine::onNavigationFailure(const bridge::NavigationFailure& failure) {
+    if (FyreTabSession* sess = tabSession(failure.tabId)) {
         sess->handleNavigationFailure(failure);
     }
 }
 
-void FyreEngine::onConnectionState(bridge::TabId tabId, const bridge::ConnectionState& state) {
+void FyreEngine::onConnectionStateChanged(bridge::TabId tabId, const bridge::ConnectionState& state) {
     if (FyreTabSession* sess = tabSession(tabId)) {
         sess->handleConnectionState(state);
     }
 }
 
 void FyreEngine::onFontFace(bridge::TabId tabId, const bridge::FontFacePayload& fontFace) {
-    (void)m_fontRegistry.registerFontFace(fontFace, &m_diagnostics, "tab#" + std::to_string(tabId));
+    const std::string summary = fontFace.nodeId != bridge::kInvalidNodeId
+        ? ("<FontFace#" + std::to_string(fontFace.nodeId) + ">")
+        : ("tab#" + std::to_string(tabId));
+    const bool loaded = m_fontRegistry.registerFontFace(fontFace, &m_diagnostics, summary);
+
+    FyreTabSession* sess = tabSession(tabId);
+    if (sess == nullptr && !m_tabs.empty()) {
+        // Fallback for host-wide CRANE_EVENT_FONT_FACE (tabId == 0)
+        sess = m_tabs.begin()->second.get();
+    }
+
+    if (loaded) {
+        // Re-sync all mounted tabs so widgets pick up newly registered font faces,
+        // THEN safely scrub and destroy any retired old lv_font_t* handles (zero UAF!).
+        for (auto& [tid, tabSess] : m_tabs) {
+            (void)tid;
+            if (tabSess) {
+                tabSess->reconciler().syncAllMountedWidgets(tabSess->nodeStore(), true);
+            }
+        }
+        m_fontRegistry.reclaimRetiredFonts();
+    }
+
+    // Dispatch "load" / "error" CustomEvent when CRANE_EVENT_FONT_FACE carries non-zero nodeId!
+    if (fontFace.nodeId != bridge::kInvalidNodeId && sess != nullptr) {
+        (void)sess->dispatchCustomEvent(
+            fontFace.nodeId,
+            loaded ? "load" : "error",
+            std::string("{\"family\":\"") + jsonEscape(fontFace.family) + "\"}");
+    }
 }
 
 } // namespace fyre::lvgl

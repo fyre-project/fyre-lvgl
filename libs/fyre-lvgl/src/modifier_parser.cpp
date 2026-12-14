@@ -142,8 +142,12 @@ bool parseDoubleToken(std::string_view s, double& out) {
     return true;
 }
 
-ModifierArg parseSingleArg(std::string_view rawArg, bool& outHasAttr) {
-    ModifierArg arg;
+bool parseSingleArg(
+    std::string_view rawArg,
+    bool& outHasAttr,
+    ModifierArg& outArg,
+    std::string& outError) {
+    outArg = ModifierArg{};
     std::string_view s = trimView(rawArg);
 
     // Optional label: `label: value` (not inside quotes/parens and not `http:` / `:slot`)
@@ -157,71 +161,69 @@ ModifierArg parseSingleArg(std::string_view rawArg, bool& outHasAttr) {
             ++ws;
         }
         if (ws < s.size() && s[ws] == ':' && (ws + 1 >= s.size() || s[ws + 1] != '/')) {
-            arg.label = std::string(s.substr(0, i));
+            outArg.label = std::string(s.substr(0, i));
             s = trimView(s.substr(ws + 1));
         }
     }
 
-    arg.rawText = std::string(s);
+    outArg.rawText = std::string(s);
     if (s.empty()) {
-        arg.kind = ModifierArg::Kind::Identifier;
-        return arg;
+        outArg.kind = ModifierArg::Kind::Identifier;
+        return true;
+    }
+
+    // Strictly reject two-way `$` binding syntax under unidirectional client-spec v1.2.0!
+    if (s.front() == '$') {
+        outError = "Two-way '$' modifier syntax is forbidden under unidirectional data flow; use one-way attr(...) + events";
+        return false;
     }
 
     // Quoted string
     if ((s.front() == '"' && s.back() == '"' && s.size() >= 2)
         || (s.front() == '\'' && s.back() == '\'' && s.size() >= 2)) {
-        arg.kind = ModifierArg::Kind::String;
-        arg.rawText = std::string(s.substr(1, s.size() - 2));
-        return arg;
-    }
-
-    // $binding
-    if (s.front() == '$' && s.size() > 1) {
-        arg.kind = ModifierArg::Kind::Binding;
-        arg.rawText = std::string(s.substr(1));
-        return arg;
+        outArg.kind = ModifierArg::Kind::String;
+        outArg.rawText = std::string(s.substr(1, s.size() - 2));
+        return true;
     }
 
     // :slot reference
     if (s.front() == ':' && s.size() > 1) {
-        arg.kind = ModifierArg::Kind::Slot;
-        arg.rawText = std::string(s.substr(1));
-        return arg;
+        outArg.kind = ModifierArg::Kind::Slot;
+        outArg.rawText = std::string(s.substr(1));
+        return true;
     }
 
-    // attr(name [, fallback])
+    // One-way attr(name [type(<type>)][, fallback])
     if (s.size() > 5
         && (s.starts_with("attr(") || s.starts_with("ATTR("))
         && s.back() == ')') {
         outHasAttr = true;
-        arg.kind = ModifierArg::Kind::AttrRef;
+        outArg.kind = ModifierArg::Kind::AttrRef;
         std::string_view inner = trimView(s.substr(5, s.size() - 6));
         const size_t comma = inner.find(',');
         if (comma != std::string_view::npos) {
             std::string_view namePart = trimView(inner.substr(0, comma));
-            // Strip optional `type(...)` suffix from `attr(data-accent type(*), #fff)`
             const size_t spacePos = namePart.find(' ');
             if (spacePos != std::string_view::npos) {
                 namePart = namePart.substr(0, spacePos);
             }
-            arg.rawText = std::string(namePart);
-            arg.fallbackText = std::string(trimView(inner.substr(comma + 1)));
+            outArg.rawText = std::string(namePart);
+            outArg.fallbackText = std::string(trimView(inner.substr(comma + 1)));
         } else {
             const size_t spacePos = inner.find(' ');
             if (spacePos != std::string_view::npos) {
                 inner = inner.substr(0, spacePos);
             }
-            arg.rawText = std::string(inner);
+            outArg.rawText = std::string(inner);
         }
-        return arg;
+        return true;
     }
 
     // Booleans
     if (s == "true" || s == "false") {
-        arg.kind = ModifierArg::Kind::Bool;
-        arg.boolValue = (s == "true");
-        return arg;
+        outArg.kind = ModifierArg::Kind::Bool;
+        outArg.boolValue = (s == "true");
+        return true;
     }
 
     // lv_color_hex(0xRRGGBB) shorthand
@@ -231,9 +233,9 @@ ModifierArg parseSingleArg(std::string_view rawArg, bool& outHasAttr) {
             inner.remove_prefix(2);
             const auto color = SafeAttributes::parseColorArgb("#" + std::string(inner));
             if (color.has_value()) {
-                arg.kind = ModifierArg::Kind::Color;
-                arg.colorArgb = *color;
-                return arg;
+                outArg.kind = ModifierArg::Kind::Color;
+                outArg.colorArgb = *color;
+                return true;
             }
         }
     }
@@ -242,9 +244,9 @@ ModifierArg parseSingleArg(std::string_view rawArg, bool& outHasAttr) {
     if (s.back() == '%') {
         double v = 0.0;
         if (parseDoubleToken(s.substr(0, s.size() - 1), v)) {
-            arg.kind = ModifierArg::Kind::Percent;
-            arg.numberValue = v;
-            return arg;
+            outArg.kind = ModifierArg::Kind::Percent;
+            outArg.numberValue = v;
+            return true;
         }
     }
 
@@ -257,20 +259,20 @@ ModifierArg parseSingleArg(std::string_view rawArg, bool& outHasAttr) {
     }
     double numVal = 0.0;
     if (parseDoubleToken(numPart, numVal)) {
-        arg.kind = ModifierArg::Kind::Number;
-        arg.numberValue = numVal;
-        return arg;
+        outArg.kind = ModifierArg::Kind::Number;
+        outArg.numberValue = numVal;
+        return true;
     }
 
     // Color literal (#RGB, #RRGGBB, #RRGGBBAA, rgb(), rgba(), hsl(), named)
     if (const auto color = SafeAttributes::parseColorArgb(s); color.has_value()) {
-        arg.kind = ModifierArg::Kind::Color;
-        arg.colorArgb = *color;
-        return arg;
+        outArg.kind = ModifierArg::Kind::Color;
+        outArg.colorArgb = *color;
+        return true;
     }
 
-    arg.kind = ModifierArg::Kind::Identifier;
-    return arg;
+    outArg.kind = ModifierArg::Kind::Identifier;
+    return true;
 }
 
 } // namespace
@@ -331,7 +333,6 @@ ModifierParseResult ModifierParser::parse(
     uint64_t modifierGeneration,
     FyreDiagnostics* diag,
     std::string_view nodeSummary) {
-    // Hard 32 KiB DoS budget BEFORE lexing and bypassing LRU cache!
     if (styleText.size() > kMaxInputBytes) {
         ModifierParseResult res;
         res.hadBudgetOrSyntaxError = true;
@@ -418,7 +419,6 @@ ModifierParseResult ModifierParser::parseUncached(
     const size_t n = styleText.size();
 
     while (pos < n) {
-        // Skip whitespace, semicolons, leading dots
         while (pos < n && (std::isspace(static_cast<unsigned char>(styleText[pos]))
                            || styleText[pos] == ';' || styleText[pos] == '.')) {
             ++pos;
@@ -427,7 +427,6 @@ ModifierParseResult ModifierParser::parseUncached(
             break;
         }
 
-        // Disallow trailing closures / raw blocks `{ ... }`
         if (styleText[pos] == '{' || styleText[pos] == '}') {
             recordIssue("Disallowed brace/closure construct in modifier expression");
             break;
@@ -435,7 +434,6 @@ ModifierParseResult ModifierParser::parseUncached(
 
         if (!isIdentStart(styleText[pos])) {
             recordIssue(std::string("Unexpected character '") + styleText[pos] + "' in modifier expression");
-            // Advance to next separator to recover cleanly
             while (pos < n && styleText[pos] != ';' && styleText[pos] != '\n') {
                 ++pos;
             }
@@ -470,16 +468,34 @@ ModifierParseResult ModifierParser::parseUncached(
         ParsedModifierCall call;
         call.name = std::string(name);
         call.context = modifierContextFor(name);
+        bool callRejected = false;
 
         if (pos < n && styleText[pos] == '(') {
-            ++pos; // consume '('
+            ++pos;
             size_t depth = 1;
-            size_t maxDepthSeen = 1;
             char quote = '\0';
             bool escaped = false;
             size_t argStart = pos;
             bool closed = false;
             bool budgetExceeded = false;
+
+            auto pushArgSlice = [&](std::string_view slice) -> bool {
+                if (slice.empty()) return true;
+                if (++astNodes > kMaxAstNodes) {
+                    recordIssue("Exceeded maximum of 1,024 AST nodes");
+                    budgetExceeded = true;
+                    return false;
+                }
+                ModifierArg parsedArg;
+                std::string argErr;
+                if (!parseSingleArg(slice, res.hasDynamicAttr, parsedArg, argErr)) {
+                    recordIssue(std::move(argErr));
+                    callRejected = true;
+                    return true;
+                }
+                call.args.push_back(std::move(parsedArg));
+                return true;
+            };
 
             while (pos < n) {
                 const char ch = styleText[pos];
@@ -509,7 +525,6 @@ ModifierParseResult ModifierParser::parseUncached(
                 }
                 if (ch == '(') {
                     ++depth;
-                    maxDepthSeen = std::max(maxDepthSeen, depth);
                     if (++astNodes > kMaxAstNodes) {
                         recordIssue("Exceeded maximum of 1,024 AST nodes inside modifier arguments");
                         budgetExceeded = true;
@@ -526,16 +541,10 @@ ModifierParseResult ModifierParser::parseUncached(
                 if (ch == ')') {
                     --depth;
                     if (depth == 0) {
-                        const std::string_view slice = trimView(styleText.substr(argStart, pos - argStart));
-                        if (!slice.empty()) {
-                            if (++astNodes > kMaxAstNodes) {
-                                recordIssue("Exceeded maximum of 1,024 AST nodes");
-                                budgetExceeded = true;
-                                break;
-                            }
-                            call.args.push_back(parseSingleArg(slice, res.hasDynamicAttr));
+                        if (!pushArgSlice(trimView(styleText.substr(argStart, pos - argStart)))) {
+                            break;
                         }
-                        ++pos; // consume ')'
+                        ++pos;
                         closed = true;
                         break;
                     }
@@ -543,14 +552,8 @@ ModifierParseResult ModifierParser::parseUncached(
                     continue;
                 }
                 if (ch == ',' && depth == 1) {
-                    const std::string_view slice = trimView(styleText.substr(argStart, pos - argStart));
-                    if (!slice.empty()) {
-                        if (++astNodes > kMaxAstNodes) {
-                            recordIssue("Exceeded maximum of 1,024 AST nodes");
-                            budgetExceeded = true;
-                            break;
-                        }
-                        call.args.push_back(parseSingleArg(slice, res.hasDynamicAttr));
+                    if (!pushArgSlice(trimView(styleText.substr(argStart, pos - argStart)))) {
+                        break;
                     }
                     ++pos;
                     argStart = pos;
@@ -570,10 +573,8 @@ ModifierParseResult ModifierParser::parseUncached(
                 recordIssue("Unclosed '(' in modifier '" + call.name + "'");
                 break;
             }
-            (void)maxDepthSeen;
         }
 
-        // Check for trailing closure after call, e.g. `on_click() { ... }`
         size_t look = pos;
         while (look < n && std::isspace(static_cast<unsigned char>(styleText[look]))) {
             ++look;
@@ -583,7 +584,9 @@ ModifierParseResult ModifierParser::parseUncached(
             break;
         }
 
-        res.calls.push_back(std::move(call));
+        if (!callRejected) {
+            res.calls.push_back(std::move(call));
+        }
     }
 
     return res;
@@ -592,7 +595,7 @@ ModifierParseResult ModifierParser::parseUncached(
 std::vector<ParsedModifierCall> ModifierParser::parseAndPartitionStatements(
     const std::vector<std::string>& statements,
     std::string_view targetTagName,
-    const std::vector<bridge::KeyValue>& nodeAttributes,
+    const bridge::AttributeMap& nodeAttributes,
     uint64_t modifierGeneration,
     FyreDiagnostics* diag,
     std::string_view nodeSummary) {
@@ -605,19 +608,19 @@ std::vector<ParsedModifierCall> ModifierParser::parseAndPartitionStatements(
                 continue;
             }
             std::optional<std::string_view> attrVal;
-            for (const auto& kv : nodeAttributes) {
-                if (kv.key == arg.rawText) {
-                    attrVal = kv.value;
-                    break;
-                }
+            if (const auto it = nodeAttributes.find(arg.rawText); it != nodeAttributes.end()) {
+                attrVal = it->second;
             }
-            std::string_view resolvedStr = attrVal.has_value()
+            const std::string_view resolvedStr = attrVal.has_value()
                 ? *attrVal
                 : std::string_view(arg.fallbackText);
             bool dummyAttr = false;
-            ModifierArg expanded = parseSingleArg(resolvedStr, dummyAttr);
-            expanded.label = std::move(arg.label);
-            arg = std::move(expanded);
+            ModifierArg expanded;
+            std::string dummyErr;
+            if (parseSingleArg(resolvedStr, dummyAttr, expanded, dummyErr)) {
+                expanded.label = std::move(arg.label);
+                arg = std::move(expanded);
+            }
         }
     };
 
@@ -640,7 +643,6 @@ std::vector<ParsedModifierCall> ModifierParser::parseAndPartitionStatements(
                     }
                     continue;
                 }
-                // VSS §11 intra-statement barrier check
                 if (seenGenericInStmt) {
                     if (diag != nullptr) {
                         diag->emit(
@@ -674,7 +676,6 @@ bool ModifierParser::probeSignature(
     if (statement.empty() || statement.size() > kMaxInputBytes) {
         return false;
     }
-    // Pure, lock-free parse with zero diagnostics
     const ModifierParseResult parsed = parseUncached(statement, nullptr, {});
     if (parsed.hadBudgetOrSyntaxError || parsed.calls.empty()) {
         return false;
@@ -685,7 +686,6 @@ bool ModifierParser::probeSignature(
         if (!isBuiltIn && !isCustom) {
             return false;
         }
-        // Signature sanity check for built-in modifiers requiring arguments
         if (isBuiltIn) {
             const bool zeroArgAllowed = (call.name == "bold" || call.name == "italic"
                                          || call.name == "resizable" || call.name == "clip_corner"

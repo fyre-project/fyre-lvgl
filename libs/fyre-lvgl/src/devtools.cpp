@@ -2,7 +2,8 @@
 
 #ifndef NDEBUG
 
-#include "fyre/bridge/wire.h"
+#include "fyre/bridge/bridge.hpp"
+#include "fyre/bridge/wire_codec.hpp"
 
 #include <lvgl.h>
 
@@ -306,7 +307,7 @@ std::string DevToolsServer::handleMcpToolCall(
         const auto manifest = m_engine.registry().buildDialectManifest();
         bridge::WireEncoder enc;
         enc.writeDialectManifest(manifest);
-        return bridge::wireToJson(bridge::WireKind::DialectManifest, enc.bytes())
+        return bridge::wireToJson(bridge::WireJsonKind::DialectManifest, enc.bytes())
             .value_or(R"({"error":"manifest serialization failed"})");
     }
     if (toolName == "fyre.getTree") {
@@ -321,15 +322,18 @@ std::string DevToolsServer::handleMcpToolCall(
         return R"({"error":"no active tab"})";
     }
     if (toolName == "fyre.getGeometry") {
-        auto& geom = m_engine.host().geometrySnapshot(targetTab);
-        const auto vp = geom.viewport();
+        auto geom = m_engine.host().geometrySnapshot(targetTab);
+        if (!geom) {
+            return R"({"error":"no geometry snapshot"})";
+        }
+        const auto vp = geom->viewport();
         std::ostringstream ss;
         ss << "{\"tabId\":" << targetTab
-           << ",\"tracked\":" << geom.trackedCount()
+           << ",\"tracked\":" << geom->trackedCount()
            << ",\"width\":" << vp.width
            << ",\"height\":" << vp.height;
         if (const auto nid = jsonGetUint(argsJson, "nodeId"); nid.has_value()) {
-            if (const auto box = geom.layoutBox(*nid); box.has_value()) {
+            if (const auto box = geom->layoutBox(*nid); box.has_value()) {
                 ss << ",\"nodeId\":" << *nid
                    << ",\"box\":{\"x\":" << box->x << ",\"y\":" << box->y
                    << ",\"width\":" << box->width << ",\"height\":" << box->height << "}";
@@ -362,8 +366,8 @@ std::string DevToolsServer::handleMcpToolCall(
         m_highlightedNode = *nid;
         bool found = false;
         if (FyreTabSession* sess = m_engine.tabSession(targetTab)) {
-            auto& geom = m_engine.host().geometrySnapshot(targetTab);
-            const auto box = geom.layoutBox(*nid);
+            auto geom = m_engine.host().geometrySnapshot(targetTab);
+            const auto box = geom ? geom->layoutBox(*nid) : std::nullopt;
             const FyreNode* node = sess->nodeStore().findNode(*nid);
             if (box.has_value()) {
                 found = true;

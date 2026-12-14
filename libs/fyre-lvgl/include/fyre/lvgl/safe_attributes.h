@@ -1,7 +1,9 @@
 #pragma once
 
+#include "fyre/bridge/url_sanitizer.hpp"
 #include "fyre/lvgl/diagnostics.h"
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -55,11 +57,10 @@ public:
         std::optional<std::string_view> raw,
         bool defaultValue);
 
-    // Sanitizes URLs; rejects javascript:, vbscript:, remote file:, control chars, traversal.
+    // Context-aware URL sanitization delegating to shared fyre::bridge::sanitizeUrl + custom-scheme authority guard.
     static std::optional<std::string> sanitizeUrl(
         std::optional<std::string_view> raw,
-        bool allowDataScheme,
-        bool allowLocalAsset,
+        bridge::UrlContext context,
         FyreDiagnostics* diag = nullptr,
         std::string_view nodeSummary = {});
 

@@ -1,7 +1,6 @@
 #pragma once
 
-#include "fyre/bridge/engine_host.h"
-#include "fyre/bridge/profile.h"
+#include "fyre/bridge/engine_host.hpp"
 #include "fyre/lvgl/capabilities.h"
 #include "fyre/lvgl/diagnostics.h"
 #include "fyre/lvgl/element_registry.h"
@@ -10,8 +9,10 @@
 #include "fyre/lvgl/lifecycle.h"
 #include "fyre/lvgl/modifier_parser.h"
 #include "fyre/lvgl/navigation.h"
+#include "fyre/lvgl/profile.h"
 #include "fyre/lvgl/tab_session.h"
 
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -25,7 +26,7 @@ class FyreEngine : public bridge::FyreEngineHostDelegate {
 public:
     explicit FyreEngine(
         std::unique_ptr<bridge::FyreEngineHost> host,
-        bridge::ClientProfile initialProfile = bridge::makeLvglProfile(bridge::LvglTargetPreset::DesktopSim),
+        bridge::ClientProfile initialProfile = makeLvglProfile(LvglTargetPreset::DesktopSim),
         std::filesystem::path lifecycleCacheDir = {});
 
     ~FyreEngine() override;
@@ -67,7 +68,7 @@ public:
     void setPreferences(bridge::UserPreferences prefs);
     [[nodiscard]] const bridge::UserPreferences& preferences() const noexcept { return m_prefs; }
     void setViewport(bridge::TabId tabId, bridge::ViewportMetrics metrics);
-    void setCssEnv(bridge::TabId tabId, const bridge::CssEnv& env);
+    void setCssEnv(bridge::TabId tabId, const bridge::CSSEnv& env);
     void setVisibility(bridge::TabId tabId, bool visible);
     void updateReachability(const bridge::ReachabilityState& state);
 
@@ -92,16 +93,18 @@ public:
     [[nodiscard]] FyreDiagnostics& diagnostics() noexcept { return m_diagnostics; }
     [[nodiscard]] FyreDeepLinkRouter& deepLinkRouter() noexcept { return m_deepLinkRouter; }
 
-    // FyreEngineHostDelegate callbacks
-    void onRenderCommit(bridge::TabId tabId, const bridge::RenderCommit& commit) override;
-    void onNavigation(bridge::TabId tabId, const bridge::NavigationEvent& event) override;
-    void onDialogRequest(bridge::TabId tabId, const bridge::DialogRequest& request) override;
-    void onConsole(bridge::TabId tabId, const bridge::ConsoleMessage& message) override;
-    void onNavigationFailure(bridge::TabId tabId, const bridge::NavigationFailure& failure) override;
-    void onConnectionState(bridge::TabId tabId, const bridge::ConnectionState& state) override;
+    // FyreEngineHostDelegate callbacks (exact fyre-bridge-cpp v0.3.0 interface)
+    void onRenderCommit(const bridge::RenderCommit& commit) override;
+    void onNavigationEvent(const bridge::NavigationEvent& event) override;
+    void onDialogRequest(const bridge::DialogRequest& request) override;
+    void onConsoleMessage(const bridge::ConsoleMessage& message) override;
+    void onNavigationFailure(const bridge::NavigationFailure& failure) override;
+    void onConnectionStateChanged(bridge::TabId tabId, const bridge::ConnectionState& state) override;
     void onFontFace(bridge::TabId tabId, const bridge::FontFacePayload& fontFace) override;
 
 private:
+    static uint32_t maxImageDimForProfile(const bridge::ClientProfile& profile) noexcept;
+
     std::unique_ptr<bridge::FyreEngineHost> m_host;
     bridge::ClientProfile m_profile;
     bridge::UserPreferences m_prefs;

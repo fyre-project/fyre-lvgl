@@ -6,7 +6,7 @@
 
 #ifndef NDEBUG
 
-#include "fyre/bridge/types.h"
+#include "fyre/bridge/types.hpp"
 #include "fyre/lvgl/engine.h"
 
 #include <optional>

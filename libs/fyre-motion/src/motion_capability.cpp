@@ -1,5 +1,6 @@
 #include "fyre/motion/motion_capability.h"
 
+#include <cmath>
 #include <sstream>
 
 namespace fyre::motion {
@@ -17,8 +18,8 @@ void FyreMotionCapability::setMockSample(MotionSample sample) {
 
 std::string FyreMotionCapability::invoke(std::string_view method, std::string_view payloadJson) {
     (void)payloadJson;
-    if (method != "requestCurrentMotion" && method != "sample") {
-        return R"({"ok":false,"error":"unsupported motion method"})";
+    if (method != "requestCurrentMotion") {
+        return R"({"error":"unsupported_method"})";
     }
     std::optional<MotionSample> s;
     if (m_provider) {
@@ -27,10 +28,17 @@ std::string FyreMotionCapability::invoke(std::string_view method, std::string_vi
         s = m_mockSample;
     }
     if (!s.has_value()) {
-        return R"({"ok":false,"error":"motion sensor unavailable"})";
+        return R"({"error":"unavailable"})";
     }
+    if (!std::isfinite(s->accelX) || !std::isfinite(s->accelY) || !std::isfinite(s->accelZ)
+        || !std::isfinite(s->rotAlpha) || !std::isfinite(s->rotBeta) || !std::isfinite(s->rotGamma)
+        || !std::isfinite(s->roll) || !std::isfinite(s->pitch) || !std::isfinite(s->yaw)
+        || !std::isfinite(s->timestamp)) {
+        return R"({"error":"invalid_reading"})";
+    }
+
     std::ostringstream ss;
-    ss << "{\"ok\":true,\"acceleration\":{\"x\":" << s->accelX
+    ss << "{\"acceleration\":{\"x\":" << s->accelX
        << ",\"y\":" << s->accelY << ",\"z\":" << s->accelZ
        << "},\"rotationRate\":{\"alpha\":" << s->rotAlpha
        << ",\"beta\":" << s->rotBeta << ",\"gamma\":" << s->rotGamma

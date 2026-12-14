@@ -29,7 +29,7 @@ int main() {
     auto host = std::make_unique<fyre::bridge::LocalVmlMockHost>("lvgl");
     auto* hostPtr = host.get();
 
-    // Register a clean VML 2.0 + VSS 1.0 route on crane-mock
+    // Register a clean VML 2.1 + VSS 1.1 route on crane-mock
     (void)hostPtr->registerRoute("/home", R"VML(<!doctype lvgl+vml>
 <vml>
   <head>
@@ -58,7 +58,7 @@ int main() {
 
     fyre::lvgl::FyreEngine engine(
         std::move(host),
-        fyre::bridge::makeLvglProfile(fyre::bridge::LvglTargetPreset::IotTft));
+        fyre::lvgl::makeLvglProfile(fyre::lvgl::LvglTargetPreset::IotTft));
 
     // Register a custom view & custom modifier BEFORE engine.start() (`SPEC.md` §3.5 & §7)
     fyre::bridge::ElementDefinitionSpec pillSpec;
@@ -99,8 +99,9 @@ int main() {
     tab->mount(lv_display_get_screen_active(disp));
     tab->syncGeometry();
 
+    const auto geom = engine.host().geometrySnapshot(tab->tabId());
     std::cout << "FyreStarter mounted " << tab->reconciler().mountedWidgetCount()
               << " LVGL widgets cleanly (tracked geometry: "
-              << engine.host().geometrySnapshot(tab->tabId()).trackedCount() << ").\n";
+              << (geom ? geom->trackedCount() : 0) << ").\n";
     return EXIT_SUCCESS;
 }

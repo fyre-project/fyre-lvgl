@@ -58,7 +58,7 @@ struct HeadlessDisplay {
 
 void runBenchmarkCli() {
     HeadlessDisplay hd(1024, 600);
-    fyre::showcase::ShowcaseController ctrl(fyre::bridge::LvglTargetPreset::Kiosk);
+    fyre::showcase::ShowcaseController ctrl(fyre::lvgl::LvglTargetPreset::Kiosk);
     ctrl.engine().diagnostics().setMirrorToStderr(false);
     EXPECT(ctrl.start("/benchmark"));
     ctrl.mount(hd.screen());
@@ -81,7 +81,7 @@ void runFullShowcaseSweep() {
     std::error_code ec;
     std::filesystem::remove_all(tmpCache, ec);
 
-    fyre::showcase::ShowcaseController ctrl(fyre::bridge::LvglTargetPreset::Kiosk, tmpCache);
+    fyre::showcase::ShowcaseController ctrl(fyre::lvgl::LvglTargetPreset::Kiosk, tmpCache);
     ctrl.engine().diagnostics().setMirrorToStderr(false);
     EXPECT(ctrl.start("/counter"));
     ctrl.mount(hd.screen());
@@ -103,7 +103,8 @@ void runFullShowcaseSweep() {
         EXPECT(sess->nodeStore().nodeCount() > 0);
         EXPECT(sess->reconciler().mountedWidgetCount() > 0);
         sess->syncGeometry();
-        EXPECT(ctrl.engine().host().geometrySnapshot(sess->tabId()).trackedCount() > 0);
+        const auto geom = ctrl.engine().host().geometrySnapshot(sess->tabId());
+        EXPECT(geom != nullptr && geom->trackedCount() > 0);
 
         const auto diags = ctrl.engine().diagnostics().recentEvents();
         if (!r.intentionalDiagnostics) {
@@ -128,19 +129,19 @@ void runFullShowcaseSweep() {
 
     // 2. Dynamic /device-native RFC 9110 Accept preset switching across all 5 LVGL targets
     ctrl.navigateTo("/device-native");
-    const std::vector<std::pair<fyre::bridge::LvglTargetPreset, std::string>> presets = {
-        {fyre::bridge::LvglTargetPreset::Kiosk, "target=kiosk"},
-        {fyre::bridge::LvglTargetPreset::Automotive, "target=automotive"},
-        {fyre::bridge::LvglTargetPreset::Watch, "target=watch"},
-        {fyre::bridge::LvglTargetPreset::IotTft, "target=embedded"},
-        {fyre::bridge::LvglTargetPreset::DesktopSim, "target=desktop-sim"},
+    const std::vector<std::pair<fyre::lvgl::LvglTargetPreset, std::string>> presets = {
+        {fyre::lvgl::LvglTargetPreset::Kiosk, "target=kiosk"},
+        {fyre::lvgl::LvglTargetPreset::Automotive, "target=automotive"},
+        {fyre::lvgl::LvglTargetPreset::Watch, "target=watch"},
+        {fyre::lvgl::LvglTargetPreset::IotTft, "target=embedded"},
+        {fyre::lvgl::LvglTargetPreset::DesktopSim, "target=desktop-sim"},
     };
     for (const auto& [preset, expectedToken] : presets) {
         ctrl.setTargetPreset(preset);
-        const auto lastAccept = ctrl.mockHost().queryLastAcceptHeader(ctrl.activeSession()->tabId());
-        EXPECT(lastAccept.has_value());
-        EXPECT(lastAccept->find("text/lvgl+vml") != std::string::npos);
-        EXPECT(lastAccept->find(expectedToken) != std::string::npos);
+        const std::string lastAccept = ctrl.mockHost().queryLastAcceptHeader(ctrl.activeSession()->tabId());
+        EXPECT(!lastAccept.empty());
+        EXPECT(lastAccept.find("text/lvgl+vml") != std::string::npos);
+        EXPECT(lastAccept.find(expectedToken) != std::string::npos);
         EXPECT(ctrl.currentVmlSource().find(expectedToken) != std::string::npos);
     }
 
@@ -152,13 +153,13 @@ void runFullShowcaseSweep() {
 
     // 4. 3-tab Source Inspector + Copy via fyre.clipboard
     ctrl.navigateTo("/vss");
-    EXPECT(ctrl.currentVmlSource().find("VSS 1.0 Cascade") != std::string::npos);
+    EXPECT(ctrl.currentVmlSource().find("VSS 1.1 Cascade") != std::string::npos);
     EXPECT(ctrl.lvglVssSource().find("@import url(\"/styles/tokens.vss\")") != std::string::npos);
     EXPECT(ctrl.tokensVssSource().find("--accent") != std::string::npos);
     EXPECT(ctrl.copySourceTabToClipboard(0));
     std::string clipOut;
     EXPECT(ctrl.engine().host().invokeCapability("fyre.clipboard", "read", "{}", clipOut) == fyre::bridge::Status::Ok);
-    EXPECT(clipOut.find("VSS 1.0 Cascade") != std::string::npos);
+    EXPECT(clipOut.find("VSS 1.1 Cascade") != std::string::npos);
 
     // 5. Real headless LVGL software render to PNG verification
     const std::filesystem::path pngOut = std::filesystem::temp_directory_path() / "fyre_lvgl_test_vss.png";

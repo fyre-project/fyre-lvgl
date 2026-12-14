@@ -1,6 +1,6 @@
 #pragma once
 
-#include "fyre/bridge/bridge.h"
+#include "fyre/bridge/bridge.hpp"
 #include "fyre/lvgl/aria_focus.h"
 #include "fyre/lvgl/capabilities.h"
 #include "fyre/lvgl/devtools.h"
@@ -14,5 +14,6 @@
 #include "fyre/lvgl/modifier_parser.h"
 #include "fyre/lvgl/navigation.h"
 #include "fyre/lvgl/node_store.h"
+#include "fyre/lvgl/profile.h"
 #include "fyre/lvgl/safe_attributes.h"
 #include "fyre/lvgl/tab_session.h"

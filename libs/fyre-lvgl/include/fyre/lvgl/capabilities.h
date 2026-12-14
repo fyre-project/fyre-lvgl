@@ -67,11 +67,20 @@ private:
     std::string m_fallbackBuffer;
 };
 
+struct PickedFileInfo {
+    std::string name;
+    std::string uri;
+    std::optional<std::string> mimeType;
+    std::optional<uint64_t> size;
+};
+
 class LvglFilePickerCapability final : public FyreCapabilityProvider {
 public:
-    using PickHandler = std::function<std::vector<std::string>(std::string_view accept, bool multiple)>;
+    using PickHandler = std::function<std::vector<PickedFileInfo>(
+        const std::vector<std::string>& accept,
+        bool multiple)>;
 
-    explicit LvglFilePickerCapability(PickHandler handler = {}, std::string rootDir = ".");
+    explicit LvglFilePickerCapability(PickHandler handler = {});
 
     [[nodiscard]] std::string_view capabilityId() const override { return "fyre.filePicker"; }
     [[nodiscard]] std::string invoke(std::string_view method, std::string_view payloadJson) override;
@@ -80,7 +89,6 @@ public:
 
 private:
     PickHandler m_handler;
-    std::string m_rootDir;
 };
 
 class LvglHapticsCapability final : public FyreCapabilityProvider {

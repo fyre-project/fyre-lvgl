@@ -18,9 +18,12 @@ AriaMetadata AriaMetadata::fromNode(
         aria.role = std::string(defaultRole);
     }
 
-    // 2. aria-label
+    // 2. aria-label (falls back to `alt` on Image/AsyncImage for accessible image description)
     if (const auto lbl = node.attribute("aria-label"); lbl.has_value()) {
         aria.label = std::string(*lbl);
+    } else if (const auto alt = node.attribute("alt"); alt.has_value()
+               && (node.tagName == "Image" || node.tagName == "AsyncImage")) {
+        aria.label = std::string(*alt);
     }
 
     // 3. aria-hint / aria-description

@@ -1,8 +1,8 @@
 #pragma once
 
-#include "fyre/bridge/mock_host.h"
-#include "fyre/bridge/profile.h"
+#include "fyre/bridge/bridge.hpp"
 #include "fyre/lvgl/engine.h"
+#include "fyre/lvgl/profile.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -36,11 +36,11 @@ struct BenchmarkMetrics {
     double depth2000WireUs = 0.0;
 };
 
-// Orchestrates all 16 canonical VML 2.0 + VSS 1.0 showcase screens driven end-to-end by crane-mock.
+// Orchestrates all 16 canonical VML 2.1 + VSS 1.1 showcase screens driven end-to-end by crane-mock.
 class ShowcaseController {
 public:
     explicit ShowcaseController(
-        bridge::LvglTargetPreset initialPreset = bridge::LvglTargetPreset::DesktopSim,
+        lvgl::LvglTargetPreset initialPreset = lvgl::LvglTargetPreset::DesktopSim,
         std::filesystem::path cacheDir = {});
 
     ~ShowcaseController();
@@ -51,7 +51,7 @@ public:
     bool start(std::string_view initialRoute = "/counter");
     void mount(lv_obj_t* container, lv_group_t* focusGroup = nullptr);
     void navigateTo(std::string_view routePath);
-    void setTargetPreset(bridge::LvglTargetPreset preset);
+    void setTargetPreset(lvgl::LvglTargetPreset preset);
     void setDarkMode(bool darkMode);
     void toggleColorScheme();
     void toggleReducedMotion();
@@ -72,7 +72,7 @@ public:
 
     [[nodiscard]] static const std::vector<ShowcaseRouteInfo>& allRoutes();
     [[nodiscard]] const std::string& currentRoute() const noexcept { return m_currentRoute; }
-    [[nodiscard]] bridge::LvglTargetPreset currentPreset() const noexcept { return m_preset; }
+    [[nodiscard]] lvgl::LvglTargetPreset currentPreset() const noexcept { return m_preset; }
     [[nodiscard]] int counterValue() const noexcept { return m_counter; }
     [[nodiscard]] bool isDarkMode() const noexcept { return m_darkMode; }
     [[nodiscard]] bool isReducedMotion() const noexcept { return m_reducedMotion; }
@@ -99,7 +99,7 @@ private:
     std::unique_ptr<lvgl::FyreEngine> m_engine;
     lvgl::FyreTabSession* m_session = nullptr;
 
-    bridge::LvglTargetPreset m_preset;
+    lvgl::LvglTargetPreset m_preset;
     std::string m_currentRoute = "/counter";
     std::string m_lastRenderedVml;
     int m_counter = 0;

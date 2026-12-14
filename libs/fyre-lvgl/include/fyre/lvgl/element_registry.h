@@ -1,9 +1,10 @@
 #pragma once
 
-#include "fyre/bridge/types.h"
+#include "fyre/bridge/types.hpp"
 #include "fyre/lvgl/capabilities.h"
 #include "fyre/lvgl/diagnostics.h"
 #include "fyre/lvgl/modifier_parser.h"
+#include "fyre/lvgl/node_store.h"
 
 #include <atomic>
 #include <functional>
@@ -19,8 +20,6 @@ struct _lv_obj_t;
 typedef struct _lv_obj_t lv_obj_t;
 
 namespace fyre::lvgl {
-
-struct FyreNode;
 
 struct ViewBuildContext {
     const FyreNode* node = nullptr;

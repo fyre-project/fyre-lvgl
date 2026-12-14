@@ -12,6 +12,7 @@ struct GeoPosition {
     double latitude = 0.0;
     double longitude = 0.0;
     double accuracy = 10.0;
+    double timestamp = 0.0;
     std::optional<double> altitude;
     std::optional<double> altitudeAccuracy;
     std::optional<double> heading;
@@ -20,6 +21,7 @@ struct GeoPosition {
 
 // Layer 3 Privacy-Isolated Opt-In Geolocation Capability (`fyre.geolocation`, `SPEC.md` §8.2).
 // NEVER linked into fyre_lvgl core, showcase, or starter unless the host app explicitly opts in.
+// Returns honest {"error":"unavailable"} when no real/injected hardware provider is present.
 class FyreLocationCapability final : public lvgl::FyreCapabilityProvider {
 public:
     using PositionProvider = std::function<std::optional<GeoPosition>()>;
@@ -31,6 +33,7 @@ public:
 
     void setProvider(PositionProvider provider);
     void setMockPosition(GeoPosition pos);
+    void clearMockPosition() noexcept { m_mockPosition.reset(); }
 
 private:
     PositionProvider m_provider;

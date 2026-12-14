@@ -1,12 +1,9 @@
-#include "fyre/bridge/profile.h"
-
-#include "fyre/bridge/wire.h"
-#include "crane_mock.h"
+#include "fyre/lvgl/profile.h"
 
 #include <algorithm>
 #include <cctype>
 
-namespace fyre::bridge {
+namespace fyre::lvgl {
 
 namespace {
 
@@ -45,7 +42,7 @@ std::optional<LvglTargetPreset> parsePresetName(std::string_view name) noexcept 
     return std::nullopt;
 }
 
-ClientProfile makeCustomLvglProfile(
+bridge::ClientProfile makeCustomLvglProfile(
     std::string target,
     int width,
     int height,
@@ -60,7 +57,7 @@ ClientProfile makeCustomLvglProfile(
     std::string locale,
     std::string dir,
     std::string osVersion) {
-    ClientProfile p;
+    bridge::ClientProfile p;
     p.dialect = std::string(kDialectName);
     p.mediaType = std::string(kVmlMediaType);
 
@@ -95,7 +92,7 @@ ClientProfile makeCustomLvglProfile(
     return p;
 }
 
-ClientProfile makeLvglProfile(LvglTargetPreset preset) {
+bridge::ClientProfile makeLvglProfile(LvglTargetPreset preset) {
     switch (preset) {
     case LvglTargetPreset::Kiosk:
         return makeCustomLvglProfile(
@@ -117,42 +114,4 @@ ClientProfile makeLvglProfile(LvglTargetPreset preset) {
         "desktop-sim", 1280, 800, 130, "32", true, true, true, "rect", "dark");
 }
 
-std::optional<std::string> formatAcceptHeader(const ClientProfile& profile) {
-    WireEncoder enc;
-    enc.writeClientProfile(profile);
-    crane_bytes_t wire{enc.bytes().data(), enc.bytes().size()};
-    crane_owned_bytes_t out{nullptr, 0};
-    if (crane_accept_format(wire, &out) != CRANE_MOCK_OK) {
-        crane_bytes_free(out);
-        return std::nullopt;
-    }
-    std::string header;
-    if (out.ptr != nullptr && out.len > 0) {
-        header.assign(reinterpret_cast<const char*>(out.ptr), out.len);
-    }
-    crane_bytes_free(out);
-    return header;
-}
-
-std::optional<ParsedAcceptProfile> parseAcceptHeader(
-    std::string_view header,
-    std::string_view dialectFilter) {
-    crane_bytes_t hdr{reinterpret_cast<const uint8_t*>(header.data()), header.size()};
-    crane_bytes_t flt{reinterpret_cast<const uint8_t*>(dialectFilter.data()), dialectFilter.size()};
-    crane_owned_bytes_t out{nullptr, 0};
-    double quality = 0.0;
-    if (crane_accept_parse_detailed(hdr, flt, &out, &quality) != CRANE_MOCK_OK) {
-        crane_bytes_free(out);
-        return std::nullopt;
-    }
-    WireDecoder dec(out.ptr, out.len);
-    ClientProfile prof;
-    const bool ok = dec.readClientProfile(prof);
-    crane_bytes_free(out);
-    if (!ok) {
-        return std::nullopt;
-    }
-    return ParsedAcceptProfile{std::move(prof), quality};
-}
-
-} // namespace fyre::bridge
+} // namespace fyre::lvgl

@@ -23,11 +23,16 @@ struct LvglReconciler::NodeBinding {
     std::string lastOptionsStr;
     lv_obj_t* innerControl = nullptr;
     lv_obj_t* overlayContainer = nullptr;
+    lv_obj_t* headerSlotContainer = nullptr;
+    lv_obj_t* footerSlotContainer = nullptr;
     lv_calendar_date_t highlightedDate{};
     bool hasHighlightedDate = false;
     bool animateEnabled = false;
     uint32_t spinnerDurationMs = 1000;
     uint32_t spinnerArcLength = 200;
+    uint64_t lastSyncedStyleRevision = 0;
+    bool lastSyncedDarkMode = true;
+    uint64_t lastSyncedModifierGeneration = 0;
     std::vector<std::pair<lv_style_prop_t, lv_style_selector_t>> appliedLocalProps;
 };
 

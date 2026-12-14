@@ -1,6 +1,6 @@
 #pragma once
 
-#include "fyre/bridge/types.h"
+#include "fyre/bridge/types.hpp"
 #include "fyre/lvgl/diagnostics.h"
 #include "fyre/lvgl/node_store.h"
 
@@ -81,7 +81,7 @@ private:
     std::unordered_map<std::string, std::list<SnapshotEntry>::iterator> m_snapshotIndex;
 };
 
-// Deep-link sanitizer & router (`SPEC.md` §4.4).
+// Deep-link sanitizer & router (`SPEC.md` §4.4 & §5.3).
 struct FyreDeepLinkConfiguration {
     std::vector<std::string> allowedSchemes = {"https", "http"};
     std::vector<std::string> allowedHosts; // empty = allow any host

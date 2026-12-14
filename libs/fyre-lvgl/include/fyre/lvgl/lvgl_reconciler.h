@@ -1,7 +1,7 @@
 #pragma once
 
-#include "fyre/bridge/geometry.h"
-#include "fyre/bridge/types.h"
+#include "fyre/bridge/geometry.hpp"
+#include "fyre/bridge/types.hpp"
 #include "fyre/lvgl/aria_focus.h"
 #include "fyre/lvgl/diagnostics.h"
 #include "fyre/lvgl/element_registry.h"
@@ -11,6 +11,7 @@
 #include "fyre/lvgl/modifier_parser.h"
 #include "fyre/lvgl/node_store.h"
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -64,8 +65,8 @@ public:
     // Applies an atomic CommitApplyResult incrementally onto the mounted LVGL tree.
     void reconcile(const FyreNodeStore& store, const CommitApplyResult& diff);
 
-    // Re-syncs styles & theme defaults across all currently mounted widgets (e.g. after theme toggle).
-    void syncAllMountedWidgets(const FyreNodeStore& store);
+    // Re-syncs styles & theme defaults across all currently mounted widgets (e.g. after theme/font update).
+    void syncAllMountedWidgets(const FyreNodeStore& store, bool forceStyleResync = true);
 
     // Renders a full frozen FyreNodeSnapshot (with isFrozenSnapshot = true).
     void renderSnapshot(const FyreNodeSnapshot& snapshot);
@@ -74,7 +75,7 @@ public:
     // `targetParent` without touching `m_widgets` / `m_bindings` (safe against NodeId overlap).
     lv_obj_t* renderAuxiliarySubtree(const bridge::SubtreeNode& root, lv_obj_t* targetParent);
 
-    // Publishes real measured `lv_obj_get_coords()` & scroll metrics in true LVGL paint order.
+    // Publishes real measured `lv_obj_get_coords()` & scroll metrics in true LVGL paint order (O(N)).
     void syncGeometry(
         const FyreNodeStore& store,
         bridge::GeometrySnapshot& geometry,
@@ -86,9 +87,10 @@ public:
     [[nodiscard]] lv_obj_t* widgetForNode(bridge::NodeId nodeId) const;
     [[nodiscard]] lv_obj_t* innerControlForNode(bridge::NodeId nodeId) const;
     [[nodiscard]] size_t mountedWidgetCount() const noexcept { return m_widgets.size(); }
+    [[nodiscard]] uint64_t styleResetCount() const noexcept { return m_styleResetCount; }
     [[nodiscard]] std::optional<AriaMetadata> ariaForNode(bridge::NodeId nodeId) const;
 
-    // Renders a headless software LVGL display frame directly to a real PNG file (via LodePNG).
+    // Renders a headless software LVGL display frame directly to a real PNG file (UI thread only).
     static bool captureDisplayToPng(lv_display_t* display, const std::string& pngPath);
 
 private:
@@ -105,10 +107,15 @@ private:
         bridge::NodeId rootId,
         lv_obj_t* parentObj);
     lv_obj_t* createWidgetForNode(const FyreNode& node, lv_obj_t* parentObj, bool& outTransparentWrapper);
-    void syncNodePropsAndStyles(
+    void syncTextContentOnly(
         const FyreNode& node,
         lv_obj_t* obj,
         const std::function<const FyreNode*(bridge::NodeId)>& lookup);
+    void syncNodePropsAndStyles(
+        const FyreNode& node,
+        lv_obj_t* obj,
+        const std::function<const FyreNode*(bridge::NodeId)>& lookup,
+        bool forceStyleResync = false);
     void resetTrackedLocalStyles(const FyreNode& node, lv_obj_t* obj, NodeBinding* binding);
     void applyWidgetThemeDefaults(std::string_view tagName, lv_obj_t* obj, bool darkMode);
     void applyModifiersToObject(
@@ -126,7 +133,7 @@ private:
     void syncSpinnerAndMotionState(lv_obj_t* obj, const FyreNode* node, NodeBinding* binding);
     void syncGridChildrenLayout(const FyreNode& parentNode, lv_obj_t* gridObj);
     void syncKeyboardBindings(const FyreNodeStore* store);
-    void applyScrollRequest(const CommitApplyResult::ScrollRequest& req);
+    void applyScrollRequest(const bridge::ScrollRequest& req);
     void applyFocusTarget(std::optional<bridge::NodeId> target);
 
     void onObjectDeleted(bridge::NodeId nodeId, NodeBinding* binding);
@@ -147,6 +154,7 @@ private:
     bool m_suppressControlCallbacks = false;
     bool m_suppressFocusCallbacks = false;
     bool m_clearing = false;
+    uint64_t m_styleResetCount = 0;
     LifecycleContextValues m_lifecycleCtx;
     std::shared_ptr<bool> m_aliveToken = std::make_shared<bool>(true);
 

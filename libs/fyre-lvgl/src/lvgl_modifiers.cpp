@@ -27,6 +27,7 @@ void LvglReconciler::resetTrackedLocalStyles(const FyreNode& node, lv_obj_t* obj
     if (obj == nullptr || binding == nullptr || !binding->hasSyncedOnce) {
         return;
     }
+    ++m_styleResetCount;
 
     if (binding->hadCustomModifier) {
         // Custom modifiers may set common visual local style props directly on obj.
@@ -47,16 +48,23 @@ void LvglReconciler::resetTrackedLocalStyles(const FyreNode& node, lv_obj_t* obj
     }
     binding->appliedLocalProps.clear();
 
-    if (binding->overlayContainer != nullptr && lv_is_initialized()) {
-        const bool prevSuppressFocus = m_suppressFocusCallbacks;
-        const bool prevSuppressCtrl = m_suppressControlCallbacks;
-        m_suppressFocusCallbacks = true;
-        m_suppressControlCallbacks = true;
-        lv_obj_delete(binding->overlayContainer);
-        binding->overlayContainer = nullptr;
-        m_suppressFocusCallbacks = prevSuppressFocus;
-        m_suppressControlCallbacks = prevSuppressCtrl;
-    }
+    auto deleteAuxContainer = [&](lv_obj_t*& ptr) {
+        if (ptr != nullptr && lv_is_initialized()) {
+            const bool prevSuppressFocus = m_suppressFocusCallbacks;
+            const bool prevSuppressCtrl = m_suppressControlCallbacks;
+            m_suppressFocusCallbacks = true;
+            m_suppressControlCallbacks = true;
+            lv_obj_delete(ptr);
+            ptr = nullptr;
+            m_suppressFocusCallbacks = prevSuppressFocus;
+            m_suppressControlCallbacks = prevSuppressCtrl;
+        } else {
+            ptr = nullptr;
+        }
+    };
+    deleteAuxContainer(binding->overlayContainer);
+    deleteAuxContainer(binding->headerSlotContainer);
+    deleteAuxContainer(binding->footerSlotContainer);
 
     applyWidgetThemeDefaults(node.tagName, obj, m_darkMode);
 }

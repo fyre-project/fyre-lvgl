@@ -5,7 +5,26 @@
 
 #include <lvgl.h>
 
+#include <vector>
+
 namespace fyre::lvgl {
+
+namespace {
+
+struct ClickHandlerToken {
+    std::weak_ptr<bool> alive;
+    FyreTabSession* session = nullptr;
+    void (*handler)(FyreTabSession*) = nullptr;
+};
+
+struct AsyncDeleteTrackToken {
+    std::weak_ptr<bool> alive;
+    FyreTabSession* session = nullptr;
+    lv_obj_t* target = nullptr;
+    std::unordered_set<lv_obj_t*>* pendingSet = nullptr;
+};
+
+} // namespace
 
 FyreTabSession::FyreTabSession(FyreEngine& engine, bridge::TabId tabId)
     : m_engine(engine)
@@ -18,7 +37,7 @@ FyreTabSession::FyreTabSession(FyreEngine& engine, bridge::TabId tabId)
           engine.diagnostics()) {
     ReconcilerCallbacks cbs;
     cbs.onInputEvent = [this](const bridge::InputEvent& ev) {
-        if (ev.tag == bridge::InputEvent::Tag::Activate) {
+        if (ev.tag == bridge::InputEventTag::Activate) {
             if (const FyreNode* node = m_store.findNode(ev.nodeId)) {
                 if (const auto act = node->attribute("action"); act.has_value()
                     && (*act == "retry" || *act == "reload" || *act == "back" || *act == "dismiss")) {
@@ -32,17 +51,21 @@ FyreTabSession::FyreTabSession(FyreEngine& engine, bridge::TabId tabId)
                     if (href.has_value() && !href->empty()) {
                         const std::string summary = "<" + node->tagName + "#" + std::to_string(node->id) + ">";
                         const auto safe = SafeAttributes::sanitizeUrl(
-                            *href, /*allowDataUri=*/false, /*allowRelative=*/true, &m_engine.diagnostics(), summary);
+                            *href, bridge::UrlContext::Link, &m_engine.diagnostics(), summary);
                         if (!safe.has_value()) {
                             return; // Blocked! FYRE-ATTR-001 emitted.
                         }
                         const auto pres = node->attribute("presentation");
                         if (pres == "sheet") {
-                            presentSheet(resolveNavigationUrl(*safe), std::string(node->attribute("title").value_or("Sheet")));
+                            presentSheet(
+                                resolveNavigationUrl(*safe),
+                                std::string(node->attribute("title").value_or("Sheet")));
                             return;
                         }
                         if (pres == "fullScreenCover" || pres == "full-screen-cover") {
-                            presentFullScreenCover(resolveNavigationUrl(*safe), std::string(node->attribute("title").value_or("Full Screen Cover")));
+                            presentFullScreenCover(
+                                resolveNavigationUrl(*safe),
+                                std::string(node->attribute("title").value_or("Full Screen Cover")));
                             return;
                         }
                         navigate(*safe);
@@ -50,6 +73,9 @@ FyreTabSession::FyreTabSession(FyreEngine& engine, bridge::TabId tabId)
                     }
                 }
             }
+        } else if (ev.tag == bridge::InputEventTag::EditControl) {
+            dispatchEditControl(ev.nodeId, ev.controlState);
+            return;
         }
         dispatchInputGuarded(ev, ev.nodeId);
     };
@@ -57,7 +83,8 @@ FyreTabSession::FyreTabSession(FyreEngine& engine, bridge::TabId tabId)
         triggerLifecycleAction(action, true);
     };
     cbs.onNavigateLink = [this](std::string_view href) {
-        const auto safe = SafeAttributes::sanitizeUrl(href, false, true, &m_engine.diagnostics(), "<Link>");
+        const auto safe = SafeAttributes::sanitizeUrl(
+            href, bridge::UrlContext::Link, &m_engine.diagnostics(), "<Link>");
         if (safe.has_value()) {
             navigate(*safe);
         }
@@ -68,12 +95,97 @@ FyreTabSession::FyreTabSession(FyreEngine& engine, bridge::TabId tabId)
 }
 
 FyreTabSession::~FyreTabSession() {
+    if (m_aliveToken) {
+        *m_aliveToken = false;
+    }
     cancelAllPendingDialogs();
     dismissDialogWidget(false);
     dismissModalWidgets(false);
-    clearErrorBannerWidget();
-    clearLifecycleOverlay();
+    clearErrorBannerWidget(false);
+    clearLifecycleOverlay(false);
+    cancelAndFlushPendingAsyncDeletes();
     m_reconciler.unmount();
+}
+
+void FyreTabSession::attachSafeClickCallback(lv_obj_t* btn, void (*handler)(FyreTabSession*)) {
+    if (btn == nullptr || handler == nullptr) {
+        return;
+    }
+    auto* tok = new ClickHandlerToken{m_aliveToken, this, handler};
+    lv_obj_add_event_cb(
+        btn,
+        [](lv_event_t* e) {
+            auto* t = static_cast<ClickHandlerToken*>(lv_event_get_user_data(e));
+            if (t == nullptr) return;
+            if (auto alive = t->alive.lock(); alive && *alive && t->session != nullptr && t->handler != nullptr) {
+                t->handler(t->session);
+            }
+        },
+        LV_EVENT_CLICKED,
+        tok);
+    lv_obj_add_event_cb(
+        btn,
+        [](lv_event_t* e) {
+            delete static_cast<ClickHandlerToken*>(lv_event_get_user_data(e));
+        },
+        LV_EVENT_DELETE,
+        tok);
+}
+
+void FyreTabSession::scheduleDeleteObject(lv_obj_t*& slot, bool async, bool isMsgbox) {
+    if (slot == nullptr) {
+        return;
+    }
+    lv_obj_t* target = slot;
+    slot = nullptr;
+    if (!lv_is_initialized()) {
+        return;
+    }
+    if (async) {
+        m_pendingAsyncDeletes.insert(target);
+        auto* tok = new AsyncDeleteTrackToken{m_aliveToken, this, target, &m_pendingAsyncDeletes};
+        lv_obj_add_event_cb(
+            target,
+            [](lv_event_t* e) {
+                auto* t = static_cast<AsyncDeleteTrackToken*>(lv_event_get_user_data(e));
+                if (t != nullptr) {
+                    if (auto alive = t->alive.lock(); alive && *alive && t->pendingSet != nullptr) {
+                        t->pendingSet->erase(t->target);
+                    }
+                    delete t;
+                }
+            },
+            LV_EVENT_DELETE,
+            tok);
+        if (isMsgbox) {
+            lv_msgbox_close_async(target);
+        } else {
+            lv_obj_set_hidden(target, true);
+            lv_obj_delete_async(target);
+        }
+    } else {
+        m_pendingAsyncDeletes.erase(target);
+        if (isMsgbox) {
+            lv_msgbox_close(target);
+        } else {
+            lv_obj_delete(target);
+        }
+    }
+}
+
+void FyreTabSession::cancelAndFlushPendingAsyncDeletes() {
+    if (!lv_is_initialized() || m_pendingAsyncDeletes.empty()) {
+        m_pendingAsyncDeletes.clear();
+        return;
+    }
+    // Synchronously deleting each pending object cancels its queued lv_async_call callback safely!
+    std::vector<lv_obj_t*> victims(m_pendingAsyncDeletes.begin(), m_pendingAsyncDeletes.end());
+    m_pendingAsyncDeletes.clear();
+    for (lv_obj_t* obj : victims) {
+        if (obj != nullptr) {
+            lv_obj_delete(obj);
+        }
+    }
 }
 
 void FyreTabSession::setOnNavigationCallback(std::function<void(const bridge::NavigationEvent&)> cb) {
@@ -83,7 +195,7 @@ void FyreTabSession::setOnNavigationCallback(std::function<void(const bridge::Na
 void FyreTabSession::setDarkMode(bool darkMode) {
     m_reconciler.setDarkMode(darkMode);
     if (m_mountContainer != nullptr) {
-        m_reconciler.syncAllMountedWidgets(m_store);
+        m_reconciler.syncAllMountedWidgets(m_store, true);
         if (m_activeLifecycleTemplate.has_value()) {
             renderLifecycleOverlayOnLvgl();
         }
@@ -94,6 +206,15 @@ void FyreTabSession::setDarkMode(bool darkMode) {
             presentModalsOnLvgl();
         }
     }
+}
+
+void FyreTabSession::setSafeAreaInsets(const bridge::CSSEnv& env) {
+    if (m_cssEnv == env && !m_cssEnvDirty) {
+        return;
+    }
+    m_cssEnv = env;
+    m_cssEnvDirty = false;
+    m_engine.setCssEnv(m_tabId, m_cssEnv);
 }
 
 void FyreTabSession::mount(lv_obj_t* container, lv_group_t* focusGroup) {
@@ -108,6 +229,7 @@ void FyreTabSession::mount(lv_obj_t* container, lv_group_t* focusGroup) {
         resetDiff.documentReset = true;
         m_reconciler.reconcile(m_store, resetDiff);
     }
+    m_cssEnvDirty = true;
     syncGeometry();
     if (m_activeLifecycleTemplate.has_value()) {
         renderLifecycleOverlayOnLvgl();
@@ -122,8 +244,9 @@ void FyreTabSession::mount(lv_obj_t* container, lv_group_t* focusGroup) {
 void FyreTabSession::unmount() {
     dismissDialogWidget(false);
     dismissModalWidgets(false);
-    clearErrorBannerWidget();
-    clearLifecycleOverlay();
+    clearErrorBannerWidget(false);
+    clearLifecycleOverlay(false);
+    cancelAndFlushPendingAsyncDeletes();
     m_reconciler.unmount();
     m_mountContainer = nullptr;
     m_focusGroup = nullptr;
@@ -141,7 +264,7 @@ std::string FyreTabSession::resolveNavigationUrl(std::string_view url) const {
 
 void FyreTabSession::navigate(std::string_view url) {
     const auto safe = SafeAttributes::sanitizeUrl(
-        url, /*allowDataUri=*/false, /*allowRelative=*/true, &m_engine.diagnostics(), "navigate()");
+        url, bridge::UrlContext::Navigation, &m_engine.diagnostics(), "navigate()");
     if (!safe.has_value()) {
         return;
     }
@@ -151,16 +274,16 @@ void FyreTabSession::navigate(std::string_view url) {
     if (const HistoryEntry* cur = m_navigation.currentEntry(); cur != nullptr && m_store.rootId().has_value()) {
         m_navigation.captureFrozenSnapshot(
             cur->entryKey,
-            m_store.createSnapshot(cur->url, cur->title));
+            m_store.captureSnapshot(cur->entryKey, cur->url, cur->title));
     }
     m_errorBanner.visible = false;
-    clearErrorBannerWidget();
+    clearErrorBannerWidget(false);
     m_engine.host().navigate(m_tabId, resolved);
 }
 
 void FyreTabSession::reload() {
     m_errorBanner.visible = false;
-    clearErrorBannerWidget();
+    clearErrorBannerWidget(false);
     m_engine.host().reload(m_tabId);
 }
 
@@ -214,22 +337,12 @@ void FyreTabSession::presentFullScreenCover(std::string url, std::string title) 
 
 void FyreTabSession::dismissSheet(bool async) {
     m_navigation.dismissSheet();
-    if (m_sheetModalObj != nullptr && lv_is_initialized()) {
-        lv_obj_t* target = m_sheetModalObj;
-        m_sheetModalObj = nullptr;
-        if (async) lv_obj_delete_async(target);
-        else lv_obj_delete(target);
-    }
+    scheduleDeleteObject(m_sheetModalObj, async, false);
 }
 
 void FyreTabSession::dismissFullScreenCover(bool async) {
     m_navigation.dismissFullScreenCover();
-    if (m_coverModalObj != nullptr && lv_is_initialized()) {
-        lv_obj_t* target = m_coverModalObj;
-        m_coverModalObj = nullptr;
-        if (async) lv_obj_delete_async(target);
-        else lv_obj_delete(target);
-    }
+    scheduleDeleteObject(m_coverModalObj, async, false);
 }
 
 void FyreTabSession::dispatchInputGuarded(const bridge::InputEvent& ev, bridge::NodeId nodeId) {
@@ -250,7 +363,18 @@ void FyreTabSession::dispatchActivate(bridge::NodeId nodeId) {
 }
 
 void FyreTabSession::dispatchEditControl(bridge::NodeId nodeId, const bridge::ControlState& state) {
-    dispatchInputGuarded(bridge::InputEvent::editControl(nodeId, state), nodeId);
+    if (m_frozenSnapshot.has_value()) {
+        m_engine.diagnostics().emit(
+            DiagnosticSeverity::Info,
+            DiagnosticCategory::Event,
+            DiagCode::kEvtSuppressed,
+            "Suppressed EditControl while rendering frozen navigation snapshot",
+            "#" + std::to_string(nodeId));
+        return;
+    }
+    // Unidirectional local edit revision tracking (NEVER mutates DOM attributes!)
+    const uint64_t editRev = m_store.recordLocalControlEdit(nodeId, state);
+    m_engine.host().dispatchInput(m_tabId, bridge::InputEvent::editControl(nodeId, state, editRev));
 }
 
 void FyreTabSession::dispatchKey(
@@ -265,16 +389,19 @@ void FyreTabSession::dispatchKey(
 }
 
 void FyreTabSession::dispatchIme(bridge::NodeId nodeId, bridge::ImePhase phase, std::string text) {
-    dispatchInputGuarded(bridge::InputEvent::ime(nodeId, phase, std::move(text)), nodeId);
+    m_store.setImeComposing(
+        nodeId,
+        phase == bridge::ImePhase::Start || phase == bridge::ImePhase::Update);
+    dispatchInputGuarded(bridge::InputEvent::imeEvent(nodeId, phase, std::move(text)), nodeId);
 }
 
 void FyreTabSession::dispatchFocus(std::optional<bridge::NodeId> nodeId) {
     m_store.setLocalFocus(nodeId);
-    dispatchInputGuarded(bridge::InputEvent::focus(nodeId), nodeId.value_or(bridge::kInvalidNodeId));
+    dispatchInputGuarded(bridge::InputEvent::focusEvent(nodeId), nodeId.value_or(bridge::kInvalidNodeId));
 }
 
 void FyreTabSession::dispatchHover(bridge::NodeId nodeId, bool isHovering) {
-    dispatchInputGuarded(bridge::InputEvent::hover(nodeId, isHovering), nodeId);
+    dispatchInputGuarded(bridge::InputEvent::hoverEvent(nodeId, isHovering), nodeId);
 }
 
 bool FyreTabSession::dispatchCustomEvent(
@@ -298,38 +425,6 @@ bool FyreTabSession::dispatchCustomEvent(
     }
     m_engine.host().dispatchInput(
         m_tabId, bridge::InputEvent::customEvent(nodeId, std::move(name), std::move(detailJson)));
-    return true;
-}
-
-bool FyreTabSession::mutateBoundAttribute(
-    bridge::NodeId nodeId,
-    std::string attrName,
-    std::optional<std::string> value,
-    std::optional<std::string> detailJson) {
-    if (m_frozenSnapshot.has_value()) {
-        m_engine.diagnostics().emit(
-            DiagnosticSeverity::Info,
-            DiagnosticCategory::Event,
-            DiagCode::kEvtSuppressed,
-            "Suppressed $binding AttributeMutation inside frozen snapshot",
-            "#" + std::to_string(nodeId));
-        return false;
-    }
-    std::string payload = detailJson.has_value()
-        ? *detailJson
-        : (value.has_value() ? ("{\"value\":\"" + *value + "\"}") : std::string("{\"value\":null}"));
-    if (!SafeAttributes::validateCustomEventJson(
-            payload, &m_engine.diagnostics(), "#" + std::to_string(nodeId))) {
-        return false;
-    }
-    if (value.has_value()) {
-        m_store.setOptimisticAttribute(nodeId, attrName, *value);
-    }
-    const std::string eventName = attrName + "Changed";
-    m_engine.host().dispatchInput(
-        m_tabId,
-        bridge::InputEvent::attributeMutation(
-            nodeId, std::move(attrName), std::move(value), eventName, std::move(payload)));
     return true;
 }
 
@@ -421,7 +516,14 @@ void FyreTabSession::syncGeometry() {
     if (m_mountContainer == nullptr) {
         return;
     }
-    m_reconciler.syncGeometry(m_store, m_engine.host().geometrySnapshot(m_tabId), m_scaleFactor);
+    if (auto geom = m_engine.host().geometrySnapshot(m_tabId)) {
+        m_reconciler.syncGeometry(m_store, *geom, m_scaleFactor);
+    }
+    // Push physical TRBL CSSEnv on mount / geometry changes (`SPEC.md` §2.3)
+    if (m_cssEnvDirty) {
+        m_cssEnvDirty = false;
+        m_engine.setCssEnv(m_tabId, m_cssEnv);
+    }
     m_engine.host().notifyLayoutUpdated(m_tabId);
 }
 
@@ -454,8 +556,19 @@ bool FyreTabSession::restoreFromState(const FyreRestorableSessionState& state) {
 }
 
 void FyreTabSession::handleRenderCommit(const bridge::RenderCommit& commit) {
-    const CommitApplyResult res = m_store.applyCommit(commit, &m_engine.diagnostics());
+    auto geom = m_engine.host().geometrySnapshot(m_tabId);
+    const CommitApplyResult res = m_store.applyCommit(
+        commit, geom.get(), m_engine.preferences().reducedMotion);
+
+    if (!res.diagnosticCode.empty()) {
+        m_engine.diagnostics().emit(
+            DiagnosticSeverity::Warning,
+            DiagnosticCategory::Bridge,
+            res.diagnosticCode,
+            res.diagnosticMessage);
+    }
     if (res.needsResync) {
+        m_store.resetSequence();
         m_engine.host().requestResync(m_tabId);
         return;
     }
@@ -467,8 +580,8 @@ void FyreTabSession::handleRenderCommit(const bridge::RenderCommit& commit) {
         m_connectionState = bridge::ConnectionState::connected();
         m_errorBanner.visible = false;
         m_lastFailedUrl.clear();
-        clearErrorBannerWidget();
-        clearLifecycleOverlay();
+        clearErrorBannerWidget(false);
+        clearLifecycleOverlay(false);
     }
     m_reconciler.setReducedMotion(m_engine.preferences().reducedMotion);
     m_reconciler.setDarkMode(m_engine.preferences().colorScheme != bridge::ColorScheme::Light);
@@ -485,7 +598,7 @@ void FyreTabSession::handleNavigation(const bridge::NavigationEvent& event) {
     m_connectionState = bridge::ConnectionState::connected();
     m_errorBanner.visible = false;
     m_lastFailedUrl.clear();
-    clearErrorBannerWidget();
+    clearErrorBannerWidget(false);
     presentModalsOnLvgl();
     if (m_onNavigationCb) {
         m_onNavigationCb(event);
@@ -515,7 +628,6 @@ void FyreTabSession::handleNavigationFailure(const bridge::NavigationFailure& fa
         "Navigation failed for '" + failure.url + "': " + failure.message);
 
     if (hasRenderedBody()) {
-        // Preserve existing healthy <body> and surface non-blocking error banner (`SPEC.md` §9.1)
         m_errorBanner.visible = true;
         m_errorBanner.url = failure.url;
         m_errorBanner.message = failure.message;
@@ -523,8 +635,8 @@ void FyreTabSession::handleNavigationFailure(const bridge::NavigationFailure& fa
         m_errorBanner.isOffline = failure.isOffline;
     }
     updateLifecycleOverlay(
-        failure.isOffline ? bridge::LifecycleTemplateKind::Disconnected
-                          : bridge::LifecycleTemplateKind::Error);
+        failure.isOffline ? bridge::LifecycleKind::Disconnected
+                          : bridge::LifecycleKind::Error);
     if (m_errorBanner.visible && !m_showingLifecycleReplace) {
         renderErrorBannerOnLvgl();
     }
@@ -532,28 +644,28 @@ void FyreTabSession::handleNavigationFailure(const bridge::NavigationFailure& fa
 
 void FyreTabSession::handleConnectionState(const bridge::ConnectionState& state) {
     m_connectionState = state;
-    switch (state.kind) {
-    case bridge::ConnectionStateKind::Launch:
-        updateLifecycleOverlay(bridge::LifecycleTemplateKind::Launch);
+    switch (state.tag) {
+    case bridge::ConnectionStateTag::Launch:
+        updateLifecycleOverlay(bridge::LifecycleKind::Launch);
         break;
-    case bridge::ConnectionStateKind::Connecting:
-        updateLifecycleOverlay(bridge::LifecycleTemplateKind::Connecting);
+    case bridge::ConnectionStateTag::Connecting:
+        updateLifecycleOverlay(bridge::LifecycleKind::Connecting);
         break;
-    case bridge::ConnectionStateKind::Connected:
+    case bridge::ConnectionStateTag::Connected:
         m_errorBanner.visible = false;
-        clearErrorBannerWidget();
-        clearLifecycleOverlay();
+        clearErrorBannerWidget(false);
+        clearLifecycleOverlay(false);
         break;
-    case bridge::ConnectionStateKind::Disconnected:
+    case bridge::ConnectionStateTag::Disconnected:
         m_lastFailedUrl.clear();
         m_reconciler.setLifecycleContext(LifecycleContextValues{
             state.reason.value_or("Disconnected"),
             std::nullopt,
             std::nullopt,
         });
-        updateLifecycleOverlay(bridge::LifecycleTemplateKind::Disconnected);
+        updateLifecycleOverlay(bridge::LifecycleKind::Disconnected);
         break;
-    case bridge::ConnectionStateKind::Error:
+    case bridge::ConnectionStateTag::Error:
         handleNavigationFailure(state.failure);
         break;
     }
@@ -565,7 +677,6 @@ void FyreTabSession::presentActiveDialogOnLvgl() {
         return;
     }
     const bridge::DialogRequest& req = m_pendingDialogs.front();
-    // Pass nullptr so LVGL creates a real modal backdrop blocking background clicks!
     lv_obj_t* mbox = lv_msgbox_create(nullptr);
     lv_obj_set_width(mbox, 420);
     const char* title = (req.kind == bridge::DialogKind::Alert) ? "Alert"
@@ -590,53 +701,33 @@ void FyreTabSession::presentActiveDialogOnLvgl() {
     lv_obj_t* okBtn = lv_msgbox_add_footer_button(mbox, "OK");
     if (req.kind != bridge::DialogKind::Alert) {
         lv_obj_t* cancelBtn = lv_msgbox_add_footer_button(mbox, "Cancel");
-        lv_obj_add_event_cb(
-            cancelBtn,
-            [](lv_event_t* e) {
-                auto* self = static_cast<FyreTabSession*>(lv_event_get_user_data(e));
-                if (self != nullptr && !self->m_pendingDialogs.empty()) {
-                    self->respondToDialog(self->m_pendingDialogs.front().id, false, std::nullopt, true);
-                }
-            },
-            LV_EVENT_CLICKED,
-            this);
-    }
-    lv_obj_add_event_cb(
-        okBtn,
-        [](lv_event_t* e) {
-            auto* self = static_cast<FyreTabSession*>(lv_event_get_user_data(e));
-            if (self != nullptr && !self->m_pendingDialogs.empty()) {
-                const auto front = self->m_pendingDialogs.front();
-                std::optional<std::string> promptText;
-                if (front.kind == bridge::DialogKind::Prompt) {
-                    if (self->m_dialogPromptInput != nullptr) {
-                        const char* txt = lv_textarea_get_text(self->m_dialogPromptInput);
-                        promptText = txt != nullptr ? std::string(txt) : std::string{};
-                    } else {
-                        promptText = front.defaultText;
-                    }
-                }
-                self->respondToDialog(front.id, true, std::move(promptText), true);
+        attachSafeClickCallback(cancelBtn, [](FyreTabSession* self) {
+            if (!self->m_pendingDialogs.empty()) {
+                self->respondToDialog(self->m_pendingDialogs.front().id, false, std::nullopt, true);
             }
-        },
-        LV_EVENT_CLICKED,
-        this);
+        });
+    }
+    attachSafeClickCallback(okBtn, [](FyreTabSession* self) {
+        if (!self->m_pendingDialogs.empty()) {
+            const auto front = self->m_pendingDialogs.front();
+            std::optional<std::string> promptText;
+            if (front.kind == bridge::DialogKind::Prompt) {
+                if (self->m_dialogPromptInput != nullptr) {
+                    const char* txt = lv_textarea_get_text(self->m_dialogPromptInput);
+                    promptText = txt != nullptr ? std::string(txt) : std::string{};
+                } else {
+                    promptText = front.defaultText;
+                }
+            }
+            self->respondToDialog(front.id, true, std::move(promptText), true);
+        }
+    });
     m_dialogObj = mbox;
 }
 
 void FyreTabSession::dismissDialogWidget(bool async) {
     m_dialogPromptInput = nullptr;
-    if (m_dialogObj != nullptr && lv_is_initialized()) {
-        lv_obj_t* target = m_dialogObj;
-        m_dialogObj = nullptr;
-        if (async) {
-            lv_msgbox_close_async(target);
-        } else {
-            lv_msgbox_close(target);
-        }
-    } else {
-        m_dialogObj = nullptr;
-    }
+    scheduleDeleteObject(m_dialogObj, async, true);
 }
 
 void FyreTabSession::presentModalsOnLvgl() {
@@ -647,10 +738,7 @@ void FyreTabSession::presentModalsOnLvgl() {
 
     // 1. Sheet presentation on lv_layer_top()
     if (const auto& sheet = m_navigation.activeSheet(); sheet.has_value()) {
-        if (m_sheetModalObj != nullptr) {
-            lv_obj_delete(m_sheetModalObj);
-            m_sheetModalObj = nullptr;
-        }
+        scheduleDeleteObject(m_sheetModalObj, false, false);
         lv_obj_t* backdrop = lv_obj_create(lv_layer_top());
         lv_obj_set_size(backdrop, lv_pct(100), lv_pct(100));
         lv_obj_set_pos(backdrop, 0, 0);
@@ -701,14 +789,9 @@ void FyreTabSession::presentModalsOnLvgl() {
         lv_obj_t* closeLbl = lv_label_create(closeBtn);
         lv_label_set_text(closeLbl, "Close");
         lv_obj_set_style_text_color(closeLbl, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
-        lv_obj_add_event_cb(
-            closeBtn,
-            [](lv_event_t* e) {
-                auto* self = static_cast<FyreTabSession*>(lv_event_get_user_data(e));
-                if (self != nullptr) self->dismissSheet(true);
-            },
-            LV_EVENT_CLICKED,
-            this);
+        attachSafeClickCallback(closeBtn, [](FyreTabSession* self) {
+            self->dismissSheet(true);
+        });
 
         lv_obj_t* urlLbl = lv_label_create(card);
         const std::string bodyTxt = "Active Sheet Route: " + sheet->url
@@ -720,16 +803,12 @@ void FyreTabSession::presentModalsOnLvgl() {
 
         m_sheetModalObj = backdrop;
     } else if (m_sheetModalObj != nullptr) {
-        lv_obj_delete(m_sheetModalObj);
-        m_sheetModalObj = nullptr;
+        scheduleDeleteObject(m_sheetModalObj, false, false);
     }
 
     // 2. FullScreenCover presentation on lv_layer_top()
     if (const auto& cover = m_navigation.activeFullScreenCover(); cover.has_value()) {
-        if (m_coverModalObj != nullptr) {
-            lv_obj_delete(m_coverModalObj);
-            m_coverModalObj = nullptr;
-        }
+        scheduleDeleteObject(m_coverModalObj, false, false);
         lv_obj_t* coverObj = lv_obj_create(lv_layer_top());
         lv_obj_set_size(coverObj, lv_pct(100), lv_pct(100));
         lv_obj_set_pos(coverObj, 0, 0);
@@ -766,14 +845,9 @@ void FyreTabSession::presentModalsOnLvgl() {
         lv_obj_t* doneLbl = lv_label_create(doneBtn);
         lv_label_set_text(doneLbl, "Done");
         lv_obj_set_style_text_color(doneLbl, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
-        lv_obj_add_event_cb(
-            doneBtn,
-            [](lv_event_t* e) {
-                auto* self = static_cast<FyreTabSession*>(lv_event_get_user_data(e));
-                if (self != nullptr) self->dismissFullScreenCover(true);
-            },
-            LV_EVENT_CLICKED,
-            this);
+        attachSafeClickCallback(doneBtn, [](FyreTabSession* self) {
+            self->dismissFullScreenCover(true);
+        });
 
         lv_obj_t* infoCard = lv_obj_create(coverObj);
         lv_obj_set_width(infoCard, lv_pct(100));
@@ -794,40 +868,23 @@ void FyreTabSession::presentModalsOnLvgl() {
 
         m_coverModalObj = coverObj;
     } else if (m_coverModalObj != nullptr) {
-        lv_obj_delete(m_coverModalObj);
-        m_coverModalObj = nullptr;
+        scheduleDeleteObject(m_coverModalObj, false, false);
     }
 }
 
 void FyreTabSession::dismissModalWidgets(bool async) {
-    if (m_sheetModalObj != nullptr && lv_is_initialized()) {
-        lv_obj_t* target = m_sheetModalObj;
-        m_sheetModalObj = nullptr;
-        if (async) lv_obj_delete_async(target);
-        else lv_obj_delete(target);
-    } else {
-        m_sheetModalObj = nullptr;
-    }
-    if (m_coverModalObj != nullptr && lv_is_initialized()) {
-        lv_obj_t* target = m_coverModalObj;
-        m_coverModalObj = nullptr;
-        if (async) lv_obj_delete_async(target);
-        else lv_obj_delete(target);
-    } else {
-        m_coverModalObj = nullptr;
-    }
+    scheduleDeleteObject(m_sheetModalObj, async, false);
+    scheduleDeleteObject(m_coverModalObj, async, false);
 }
 
-void FyreTabSession::updateLifecycleOverlay(bridge::LifecycleTemplateKind kind) {
+void FyreTabSession::updateLifecycleOverlay(bridge::LifecycleKind kind) {
     const std::string originUrl = (m_navigation.currentEntry() != nullptr)
         ? m_navigation.currentEntry()->url
         : (!m_lastFailedUrl.empty() ? m_lastFailedUrl : std::string("https://fyre.local/"));
 
-    ResolvedLifecycleTemplate tmpl = m_engine.lifecycleStore().resolve(
-        kind, originUrl, &m_engine.diagnostics());
+    ResolvedLifecycleTemplate tmpl = m_engine.lifecycleStore().resolve(kind, originUrl);
     m_activeLifecycleTemplate = tmpl;
 
-    // `replace` renders an opaque cover while keeping FyreNodeStore alive underneath (`SPEC.md` §9.4)
     m_showingLifecycleReplace = !hasRenderedBody()
         || (tmpl.presentation == bridge::LifecyclePresentation::Replace);
 
@@ -835,10 +892,7 @@ void FyreTabSession::updateLifecycleOverlay(bridge::LifecycleTemplateKind kind) 
 }
 
 void FyreTabSession::renderLifecycleOverlayOnLvgl() {
-    if (m_lifecycleContainer != nullptr && lv_is_initialized()) {
-        lv_obj_delete(m_lifecycleContainer);
-        m_lifecycleContainer = nullptr;
-    }
+    scheduleDeleteObject(m_lifecycleContainer, false, false);
     if (!m_activeLifecycleTemplate.has_value() || m_mountContainer == nullptr || !lv_is_initialized()) {
         return;
     }
@@ -876,16 +930,15 @@ void FyreTabSession::renderLifecycleOverlayOnLvgl() {
     lv_obj_set_style_bg_color(card, lv_color_hex(dark ? 0x161F30 : 0xFFFFFF), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(card, LV_OPA_COVER, LV_PART_MAIN);
     lv_obj_set_style_border_width(card, 2, LV_PART_MAIN);
-    const uint32_t accentBorder = (tmpl.kind == bridge::LifecycleTemplateKind::Error)
+    const uint32_t accentBorder = (tmpl.kind == bridge::LifecycleKind::Error)
         ? 0xEF4444u
-        : (tmpl.kind == bridge::LifecycleTemplateKind::Disconnected ? 0xF59E0Bu : 0x38BDF8u);
+        : (tmpl.kind == bridge::LifecycleKind::Disconnected ? 0xF59E0Bu : 0x38BDF8u);
     lv_obj_set_style_border_color(card, lv_color_hex(accentBorder), LV_PART_MAIN);
     lv_obj_set_style_radius(card, 14, LV_PART_MAIN);
     lv_obj_set_style_pad_all(card, 18, LV_PART_MAIN);
     lv_obj_set_style_pad_row(card, 10, LV_PART_MAIN);
     lv_obj_set_scrollable(card, false);
 
-    // Tier & mode header pill so the active 4-tier lifecycle presentation is visually unmistakable
     lv_obj_t* metaLbl = lv_label_create(card);
     std::string meta = std::string("LIFECYCLE TIER ") + std::to_string(static_cast<int>(tmpl.tier))
         + (m_showingLifecycleReplace ? "  |  REPLACE MODE" : "  |  OVERLAY MODE");
@@ -893,8 +946,8 @@ void FyreTabSession::renderLifecycleOverlayOnLvgl() {
     lv_obj_set_style_text_font(metaLbl, &lv_font_montserrat_12, LV_PART_MAIN);
     lv_obj_set_style_text_color(metaLbl, lv_color_hex(accentBorder), LV_PART_MAIN);
 
-    if (tmpl.root.has_value()) {
-        (void)m_reconciler.renderAuxiliarySubtree(*tmpl.root, card);
+    if (tmpl.rootNode.has_value()) {
+        (void)m_reconciler.renderAuxiliarySubtree(*tmpl.rootNode, card);
     } else {
         lv_obj_t* fallbackLbl = lv_label_create(card);
         lv_label_set_text(fallbackLbl, "Lifecycle screen active.");
@@ -908,22 +961,11 @@ void FyreTabSession::renderLifecycleOverlayOnLvgl() {
 void FyreTabSession::clearLifecycleOverlay(bool async) {
     m_activeLifecycleTemplate.reset();
     m_showingLifecycleReplace = false;
-    if (m_lifecycleContainer != nullptr && lv_is_initialized()) {
-        lv_obj_t* target = m_lifecycleContainer;
-        m_lifecycleContainer = nullptr;
-        if (async) {
-            lv_obj_set_hidden(target, true);
-            lv_obj_delete_async(target);
-        } else {
-            lv_obj_delete(target);
-        }
-    } else {
-        m_lifecycleContainer = nullptr;
-    }
+    scheduleDeleteObject(m_lifecycleContainer, async, false);
 }
 
 void FyreTabSession::renderErrorBannerOnLvgl() {
-    clearErrorBannerWidget();
+    clearErrorBannerWidget(false);
     if (!m_errorBanner.visible || m_mountContainer == nullptr || !lv_is_initialized()) {
         return;
     }
@@ -962,14 +1004,9 @@ void FyreTabSession::renderErrorBannerOnLvgl() {
     lv_obj_t* retryLbl = lv_label_create(retryBtn);
     lv_label_set_text(retryLbl, "Retry");
     lv_obj_set_style_text_color(retryLbl, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
-    lv_obj_add_event_cb(
-        retryBtn,
-        [](lv_event_t* e) {
-            auto* self = static_cast<FyreTabSession*>(lv_event_get_user_data(e));
-            if (self != nullptr) self->retryLastFailure(true);
-        },
-        LV_EVENT_CLICKED,
-        this);
+    attachSafeClickCallback(retryBtn, [](FyreTabSession* self) {
+        self->retryLastFailure(true);
+    });
 
     lv_obj_t* dismissBtn = lv_button_create(banner);
     lv_obj_set_style_bg_color(dismissBtn, lv_color_hex(0x7F1D1D), LV_PART_MAIN);
@@ -979,32 +1016,16 @@ void FyreTabSession::renderErrorBannerOnLvgl() {
     lv_obj_t* dismissLbl = lv_label_create(dismissBtn);
     lv_label_set_text(dismissLbl, "Dismiss");
     lv_obj_set_style_text_color(dismissLbl, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
-    lv_obj_add_event_cb(
-        dismissBtn,
-        [](lv_event_t* e) {
-            auto* self = static_cast<FyreTabSession*>(lv_event_get_user_data(e));
-            if (self != nullptr) self->dismissErrorBanner(true);
-        },
-        LV_EVENT_CLICKED,
-        this);
+    attachSafeClickCallback(dismissBtn, [](FyreTabSession* self) {
+        self->dismissErrorBanner(true);
+    });
 
     lv_obj_move_foreground(banner);
     m_errorBannerObj = banner;
 }
 
 void FyreTabSession::clearErrorBannerWidget(bool async) {
-    if (m_errorBannerObj != nullptr && lv_is_initialized()) {
-        lv_obj_t* target = m_errorBannerObj;
-        m_errorBannerObj = nullptr;
-        if (async) {
-            lv_obj_set_hidden(target, true);
-            lv_obj_delete_async(target);
-        } else {
-            lv_obj_delete(target);
-        }
-    } else {
-        m_errorBannerObj = nullptr;
-    }
+    scheduleDeleteObject(m_errorBannerObj, async, false);
 }
 
 } // namespace fyre::lvgl

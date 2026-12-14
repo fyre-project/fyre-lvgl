@@ -1,5 +1,6 @@
 #include "fyre/lvgl/navigation.h"
 
+#include "fyre/bridge/url_sanitizer.hpp"
 #include "fyre/lvgl/safe_attributes.h"
 
 #include <algorithm>
@@ -29,7 +30,11 @@ std::string jsonEscape(std::string_view s) {
         case '\n': out += "\\n"; break;
         case '\r': out += "\\r"; break;
         case '\t': out += "\\t"; break;
-        default: out.push_back(static_cast<char>(c)); break;
+        default:
+            if (c >= 0x20u) {
+                out.push_back(static_cast<char>(c));
+            }
+            break;
         }
     }
     return out;
@@ -37,14 +42,16 @@ std::string jsonEscape(std::string_view s) {
 
 bool containsDotSegment(std::string_view path) {
     size_t pos = 0;
-    while (pos < path.size()) {
+    while (pos <= path.size()) {
         size_t next = path.find('/', pos);
-        if (next == std::string_view::npos) {
-            next = path.size();
-        }
-        const std::string_view seg = path.substr(pos, next - pos);
+        const std::string_view seg = (next == std::string_view::npos)
+            ? path.substr(pos)
+            : path.substr(pos, next - pos);
         if (seg == "." || seg == "..") {
             return true;
+        }
+        if (next == std::string_view::npos) {
+            break;
         }
         pos = next + 1;
     }
@@ -225,29 +232,22 @@ std::optional<std::string> FyreDeepLinkConfiguration::resolve(
         return std::nullopt;
     };
 
-    if (incomingUrl.empty()) {
-        return reject("empty URL");
+    // First enforce shared fyre::bridge::sanitizeUrl baseline (rejects control chars, %2e, %5c,
+    // userinfo, javascript:, file:, intent:, protocol-relative, dot segments, etc.)
+    const auto baseSanitized = bridge::sanitizeUrl(incomingUrl, bridge::UrlContext::DeepLink);
+    if (!baseSanitized.has_value()) {
+        return reject("failed canonical DeepLink URL sanitization");
     }
-    for (unsigned char c : incomingUrl) {
-        if (c < 0x20u || c == 0x7Fu || c == '\\') {
-            return reject("contains control characters or backslash");
-        }
-    }
-    const std::string lower = toLowerAscii(incomingUrl);
-    if (lower.find("%00") != std::string::npos || lower.find("%5c") != std::string::npos) {
-        return reject("contains encoded null byte or backslash");
-    }
+    const std::string& safeIn = *baseSanitized;
+    const std::string lower = toLowerAscii(safeIn);
 
     const size_t schemeSep = lower.find("://");
     if (schemeSep == std::string::npos) {
         return reject("missing scheme separator '://'");
     }
     const std::string scheme = lower.substr(0, schemeSep);
-    if (scheme == "javascript" || scheme == "vbscript" || scheme == "data" || scheme == "file") {
-        return reject("forbidden scheme");
-    }
 
-    const std::string_view afterScheme = incomingUrl.substr(schemeSep + 3);
+    const std::string_view afterScheme = std::string_view(safeIn).substr(schemeSep + 3u);
     const size_t pathPos = afterScheme.find_first_of("/?#");
     const std::string_view authority = (pathPos == std::string_view::npos)
         ? afterScheme
@@ -256,11 +256,11 @@ std::optional<std::string> FyreDeepLinkConfiguration::resolve(
         ? std::string_view{}
         : afterScheme.substr(pathPos);
 
-    if (authority.find('@') != std::string_view::npos) {
-        return reject("userinfo (user:pass@) is forbidden in deep links");
+    if (authority.empty() || authority == "." || authority == ".."
+        || authority.find('@') != std::string_view::npos) {
+        return reject("invalid or traversal authority segment");
     }
 
-    // Extract path-only portion before ? or #
     const size_t qPos = pathAndRest.find_first_of("?#");
     const std::string_view pathOnly = (qPos == std::string_view::npos)
         ? pathAndRest
@@ -269,18 +269,28 @@ std::optional<std::string> FyreDeepLinkConfiguration::resolve(
         return reject("dot-segment path traversal is forbidden");
     }
 
-    // Custom scheme rewrite (must reject port overrides)
+    // Custom scheme rewrite (e.g. fyre://counter -> https://fyre.local/counter).
+    // Strictly rejects port overrides, dot-segment authority (`fyre://../admin`), and re-validates final URL!
     if (const auto mapIt = customSchemeToOrigin.find(scheme); mapIt != customSchemeToOrigin.end()) {
         if (authority.find(':') != std::string_view::npos) {
             return reject("port overrides are forbidden on custom-scheme deep links");
         }
-        std::string rewritten = mapIt->second;
-        if (!authority.empty()) {
-            rewritten += "/";
-            rewritten += std::string(authority);
+        if (containsDotSegment(authority)) {
+            return reject("dot-segment path traversal in custom-scheme authority is forbidden");
         }
-        rewritten += std::string(pathAndRest);
-        return rewritten;
+        std::string rewritten = mapIt->second;
+        while (!rewritten.empty() && rewritten.back() == '/') {
+            rewritten.pop_back();
+        }
+        rewritten += "/";
+        rewritten.append(authority);
+        rewritten.append(pathAndRest);
+
+        const auto finalSanitized = bridge::sanitizeUrl(rewritten, bridge::UrlContext::Navigation);
+        if (!finalSanitized.has_value()) {
+            return reject("rewritten custom-scheme URL failed Navigation sanitization");
+        }
+        return finalSanitized;
     }
 
     const bool schemeAllowed = std::find(allowedSchemes.begin(), allowedSchemes.end(), scheme)
@@ -308,7 +318,7 @@ std::optional<std::string> FyreDeepLinkConfiguration::resolve(
         }
     }
 
-    return std::string(incomingUrl);
+    return safeIn;
 }
 
 FyreDeepLinkRouter::FyreDeepLinkRouter(FyreDeepLinkConfiguration config)
@@ -374,7 +384,6 @@ std::optional<FyreRestorableSessionState> FyreRestorableSessionState::decodeJson
         return fail("corrupt JSON");
     }
 
-    // Check schemaVersion == 1
     const size_t svPos = json.find("\"schemaVersion\"");
     if (svPos == std::string_view::npos) return fail("missing schemaVersion");
     size_t colon = json.find(':', svPos);
@@ -417,7 +426,6 @@ std::optional<FyreRestorableSessionState> FyreRestorableSessionState::decodeJson
     if (!urlOpt.has_value()) {
         return fail("missing url");
     }
-    // Re-run URL scheme allowlist validation (`http`/`https` only)
     FyreDeepLinkConfiguration cfg;
     cfg.allowedSchemes = {"https", "http"};
     if (!cfg.resolve(*urlOpt, nullptr).has_value()) {

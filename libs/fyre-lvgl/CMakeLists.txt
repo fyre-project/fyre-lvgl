@@ -1,5 +1,6 @@
 add_library(fyre_lvgl STATIC
     include/fyre/lvgl/runtime.h
+    include/fyre/lvgl/profile.h
     include/fyre/lvgl/diagnostics.h
     include/fyre/lvgl/safe_attributes.h
     include/fyre/lvgl/modifier_parser.h
@@ -15,12 +16,12 @@ add_library(fyre_lvgl STATIC
     include/fyre/lvgl/tab_session.h
     include/fyre/lvgl/engine.h
     include/fyre/lvgl/devtools.h
+    src/profile.cpp
     src/diagnostics.cpp
     src/safe_attributes.cpp
     src/modifier_parser.cpp
     src/capabilities.cpp
     src/element_registry.cpp
-    src/node_store.cpp
     src/lifecycle.cpp
     src/navigation.cpp
     src/font_registry.cpp
@@ -35,10 +36,16 @@ add_library(fyre_lvgl STATIC
 
 add_library(fyre::lvgl ALIAS fyre_lvgl)
 
+set_target_properties(fyre_lvgl PROPERTIES
+    EXPORT_NAME lvgl
+    OUTPUT_NAME fyre_lvgl
+    VERSION ${PROJECT_VERSION}
+)
+
 target_include_directories(fyre_lvgl
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-        $<INSTALL_INTERFACE:include>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 
 target_compile_features(fyre_lvgl PUBLIC cxx_std_20)
@@ -49,7 +56,7 @@ target_link_libraries(fyre_lvgl
         fyre::bridge
         fyre_lvgl_sdk
     PRIVATE
-        fyre_compile_options
+        $<BUILD_INTERFACE:fyre_compile_options>
 )
 
 if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/fyre_lvgl_tests.cpp")
@@ -61,6 +68,10 @@ if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/fyre_lvgl_tests.c
         PRIVATE
             fyre::lvgl
             fyre_compile_options
+    )
+    target_compile_definitions(fyre_lvgl_tests
+        PRIVATE
+            FYRE_LVGL_ASSET_DIR="${FYRE_LVGL_ROOT_DIR}/app/assets"
     )
 
     add_test(NAME fyre_lvgl_tests COMMAND fyre_lvgl_tests)

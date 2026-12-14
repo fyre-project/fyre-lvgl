@@ -90,9 +90,9 @@ void testDialectManifestAndBootImmutability() {
         return std::string(arg);
     }));
 
-    // Reject all 8 exact lowercase reserved envelope tags
+    // Reject all 9 exact lowercase reserved envelope tags
     const std::vector<std::string> reserved = {
-        "vml", "head", "body", "script", "style", "link", "title", "meta"
+        "vml", "head", "body", "script", "style", "link", "title", "meta", "template"
     };
     for (const std::string& bad : reserved) {
         ElementDefinitionSpec s;
@@ -136,21 +136,19 @@ void testDialectManifestAndBootImmutability() {
 
     WireEncoder enc;
     enc.writeDialectManifest(*queried);
-    const auto json = wireToJson(WireKind::DialectManifest, enc.bytes());
+    const auto json = wireToJson(WireJsonKind::DialectManifest, enc.bytes());
     EXPECT(json.has_value());
     EXPECT(json->find("CustomTelemetryCard") != std::string::npos);
 }
 
 void testCommitSequencing2000DepthAndDag() {
-    FyreDiagnostics diag;
-    diag.setMirrorToStderr(false);
     FyreNodeStore store;
 
     // 1. Sequence == 0 rejected
     RenderCommit zeroSeq;
     zeroSeq.sequence = 0;
-    const auto rZero = store.applyCommit(zeroSeq, &diag);
-    EXPECT(!rZero.applied && rZero.needsResync);
+    const auto rZero = store.applyCommit(zeroSeq);
+    EXPECT(!rZero.applied && rZero.needsResync && rZero.diagnosticCode == "FYRE-BRIDGE-001");
 
     // 2. 2,000-depth iterative ResetDocument, snapshot, and teardown
     constexpr uint64_t kDepth = 2020;
@@ -171,19 +169,19 @@ void testCommitSequencing2000DepthAndDag() {
     RenderCommit c1;
     c1.sequence = std::numeric_limits<uint64_t>::max();
     c1.ops.push_back(RenderOp::resetDocument(std::move(root)));
-    const auto r1 = store.applyCommit(c1, &diag);
+    const auto r1 = store.applyCommit(c1);
     EXPECT(r1.applied && r1.documentReset);
     EXPECT(store.nodeCount() == kDepth);
 
     // Snapshot depth 2,020 iteratively
-    const FyreNodeSnapshot snap = store.createSnapshot("https://fyre.local/deep", "Deep");
+    const FyreNodeSnapshot snap = store.captureSnapshot("k-deep", "https://fyre.local/deep", "Deep");
     EXPECT(snap.nodes.size() == kDepth);
 
     // 3. u64::MAX -> 1 wraparound MUST succeed!
     RenderCommit cWrap;
     cWrap.sequence = 1;
     cWrap.ops.push_back(RenderOp::setText(kDepth, "bottom-updated"));
-    const auto rWrap = store.applyCommit(cWrap, &diag);
+    const auto rWrap = store.applyCommit(cWrap);
     EXPECT(rWrap.applied && !rWrap.needsResync);
     EXPECT(store.findNode(kDepth)->textValue == "bottom-updated");
 
@@ -191,8 +189,8 @@ void testCommitSequencing2000DepthAndDag() {
     RenderCommit cGap;
     cGap.sequence = 5;
     cGap.ops.push_back(RenderOp::setText(kDepth, "stale"));
-    const auto rGap = store.applyCommit(cGap, &diag);
-    EXPECT(!rGap.applied && rGap.needsResync);
+    const auto rGap = store.applyCommit(cGap);
+    EXPECT(!rGap.applied && rGap.needsResync && rGap.diagnosticCode == "FYRE-BRIDGE-001");
 
     // 5. Intra-subtree duplicate ID / DAG rejection
     SubtreeNode dupRoot;
@@ -210,16 +208,16 @@ void testCommitSequencing2000DepthAndDag() {
     RenderCommit cDup;
     cDup.sequence = 2;
     cDup.ops.push_back(RenderOp::resetDocument(std::move(dupRoot)));
-    const auto rDup = store.applyCommit(cDup, &diag);
-    EXPECT(!rDup.applied && rDup.needsResync);
+    const auto rDup = store.applyCommit(cDup);
+    EXPECT(!rDup.applied && rDup.needsResync && rDup.diagnosticCode == "FYRE-BRIDGE-001");
 
     // 6. Out-of-bounds style_table index emits FYRE-BRIDGE-001 safely without crash
     RenderCommit cOob;
     cOob.sequence = 2;
     cOob.styleTable = {".pad_all(8)"};
     cOob.ops.push_back(RenderOp::setInternedStyles(1, {0u, 99u}));
-    const auto rOob = store.applyCommit(cOob, &diag);
-    EXPECT(rOob.applied);
+    const auto rOob = store.applyCommit(cOob);
+    EXPECT(rOob.applied && rOob.diagnosticCode == "FYRE-BRIDGE-001");
     EXPECT(store.findNode(1)->resolvedStyleStatements->size() == 1);
 
     store.clear();
@@ -256,11 +254,12 @@ void testAdversarialModifierFuzzAndLru() {
     const auto rDepth = parser.parse(deepParens, 1, &diag, "<Box#3>");
     EXPECT(rDepth.hadBudgetOrSyntaxError);
 
-    // 4. Disallowed host-language constructs & trailing closures rejected
+    // 4. Disallowed host-language constructs, trailing closures, and forbidden $ syntax rejected
     EXPECT(parser.parse("struct Evil { let x = 1; }", 1, &diag).hadBudgetOrSyntaxError);
     EXPECT(parser.parse("func hack() { }", 1, &diag).hadBudgetOrSyntaxError);
     EXPECT(parser.parse(".on_click() { doBad(); }", 1, &diag).hadBudgetOrSyntaxError);
     EXPECT(parser.parse(".text_font(\"unterminated", 1, &diag).hadBudgetOrSyntaxError);
+    EXPECT(parser.parse(".sheet(isPresented: $openModal)", 1, &diag).hadBudgetOrSyntaxError);
 
     // 5. 512-entry LRU cache + modifierGeneration invalidation + attr() bypass
     parser.clearCache();
@@ -312,9 +311,10 @@ void testAdversarialModifierFuzzAndLru() {
     EXPECT(SafeAttributes::parseNonNegativeExtent("-20", 8.0, &diag) == 8.0);
     const SafeRange rng = SafeAttributes::parseRange("100", "10", std::nullopt, 0.0, 100.0, &diag);
     EXPECT(rng.min == 10.0 && rng.max == 100.0);
-    EXPECT(!SafeAttributes::sanitizeUrl("javascript:alert(1)", false, false, &diag).has_value());
-    EXPECT(!SafeAttributes::sanitizeUrl("vbscript:msgbox(1)", false, false, &diag).has_value());
-    EXPECT(!SafeAttributes::sanitizeUrl("https://evil.com/../secret", false, false, &diag).has_value());
+    EXPECT(!SafeAttributes::sanitizeUrl("javascript:alert(1)", UrlContext::Navigation, &diag).has_value());
+    EXPECT(!SafeAttributes::sanitizeUrl("vbscript:msgbox(1)", UrlContext::Navigation, &diag).has_value());
+    EXPECT(!SafeAttributes::sanitizeUrl("https://evil.com/../secret", UrlContext::Navigation, &diag).has_value());
+    EXPECT(!SafeAttributes::sanitizeUrl("fyre://../admin", UrlContext::DeepLink, &diag).has_value());
     EXPECT(!SafeAttributes::validateCustomEventJson(R"({"x":NaN})", &diag));
     EXPECT(!SafeAttributes::validateCustomEventJson("{broken", &diag));
     EXPECT(SafeAttributes::validateCustomEventJson(R"({"value":42,"ok":true})", &diag));
@@ -359,7 +359,8 @@ void testVssCascadeAndSupportsProbe(HeadlessLvglFixture& fx) {
     tab->syncGeometry();
 
     EXPECT(tab->reconciler().mountedWidgetCount() >= 2);
-    EXPECT(engine.host().geometrySnapshot(tab->tabId()).trackedCount() >= 2);
+    const auto geomSnap = engine.host().geometrySnapshot(tab->tabId());
+    EXPECT(geomSnap != nullptr && geomSnap->trackedCount() >= 2);
 
     // Confirm @supports (.bg_color(#38bdf8)) matched (radius 14) and imaginaryLvglOp did NOT (99)
     bool foundRadius14 = false;
@@ -395,19 +396,22 @@ void test4TierLifecycleAndDiskCache() {
 
     FyreDiagnostics diag;
     diag.setMirrorToStderr(false);
-    FyreLifecycleTemplateStore store(tmpDir);
+    auto diagCb = [&diag](std::string_view code, std::string_view msg) {
+        diag.emit(DiagnosticSeverity::Warning, DiagnosticCategory::Navigation, code, msg);
+    };
+    FyreLifecycleTemplateStore store(tmpDir, diagCb);
 
     // Tier 4 Built-in fallback when nothing registered
-    const auto t4 = store.resolve(LifecycleTemplateKind::Disconnected, "https://example.org/a", &diag);
+    const auto t4 = store.resolve(LifecycleKind::Disconnected, "https://example.org/a");
     EXPECT(t4.tier == LifecycleTemplateTier::BuiltIn);
 
     // Tier 3 Bundled
     EXPECT(store.registerBundledVml(R"VML(<!doctype lvgl+vml>
-<vml><head><VStack template="disconnected" presentation="overlay"><Label>Bundled Offline</Label></VStack></head><body/></vml>)VML", &diag));
-    const auto t3 = store.resolve(LifecycleTemplateKind::Disconnected, "https://example.org/a", &diag);
+<vml><head><VStack template="disconnected" presentation="overlay"><Label>Bundled Offline</Label></VStack></head><body/></vml>)VML"));
+    const auto t3 = store.resolve(LifecycleKind::Disconnected, "https://example.org/a");
     EXPECT(t3.tier == LifecycleTemplateTier::Bundled);
 
-    // Tier 1 Live head + Tier 2 persisted disk cache
+    // Tier 1 Live head + Tier 2 persisted disk cache (strictly origin-partitioned!)
     NodeId cursor = 1;
     const auto env = parseVmlEnvelope(R"VML(<!doctype lvgl+vml>
 <vml>
@@ -419,31 +423,44 @@ void test4TierLifecycleAndDiskCache() {
   </head>
   <body><VStack/></body>
 </vml>)VML", cursor);
-    EXPECT(env.ok() && env.envelope->lifecycleTemplates.size() == 1);
+    EXPECT(env.has_value() && env->lifecycleTemplates.size() == 1);
 
-    store.updateFromLiveHead("https://example.org/page1", env.envelope->lifecycleTemplates, &diag);
-    const auto t1 = store.resolve(LifecycleTemplateKind::Disconnected, "https://example.org/page2", &diag);
+    store.ingestParsedTemplates("https://example.org/page1", env->lifecycleTemplates);
+    const auto t1 = store.resolve(LifecycleKind::Disconnected, "https://example.org/page2");
     EXPECT(t1.tier == LifecycleTemplateTier::LiveRemoteHead);
     EXPECT(t1.presentation == LifecyclePresentation::Replace);
 
-    // Non-destructive merge: empty templates MUST NOT wipe persisted Tier 2
-    store.updateFromLiveHead("https://example.org/page2", {}, &diag);
+    // Origin isolation: another origin MUST NOT inherit example.org's live template!
+    const auto otherOrigin = store.resolve(LifecycleKind::Disconnected, "https://other.example.net/page1");
+    EXPECT(otherOrigin.tier == LifecycleTemplateTier::Bundled);
 
-    // Cold restart simulation: clear in-memory caches and resolve from SHA-256 disk JSON (Tier 2)
-    store.clearMemoryCache();
-    const auto t2 = store.resolve(LifecycleTemplateKind::Disconnected, "https://example.org/page3", &diag);
-    EXPECT(t2.tier == LifecycleTemplateTier::PersistedRemoteHead);
-    EXPECT(std::filesystem::exists(store.originCacheFilePath("https://example.org")));
+    // Non-destructive merge: empty templates MUST NOT wipe persisted Tier 2
+    store.ingestParsedTemplates("https://example.org/page2", {});
+
+    // Cold restart simulation: fresh store over same disk cache resolves Tier 2 from SHA-256 JSON
+    EXPECT(std::filesystem::exists(store.diskPathForOrigin("https://example.org")));
+    {
+        FyreLifecycleTemplateStore coldStore(tmpDir, diagCb);
+        EXPECT(coldStore.registerBundledVml(R"VML(<!doctype lvgl+vml>
+<vml><head><VStack template="disconnected" presentation="overlay"><Label>Bundled Offline</Label></VStack></head><body/></vml>)VML"));
+        const auto t2 = coldStore.resolve(LifecycleKind::Disconnected, "https://example.org/page3");
+        EXPECT(t2.tier == LifecycleTemplateTier::PersistedRemoteHead);
+    }
 
     // Corrupt disk cache recovery -> FYRE-LIFECYCLE-001 & fallback to Tier 3!
     {
-        std::ofstream corrupt(store.originCacheFilePath("https://example.org"), std::ios::trunc);
+        std::ofstream corrupt(store.diskPathForOrigin("https://example.org"), std::ios::trunc);
         corrupt << "{corrupt schemaVersion: 999";
     }
-    store.clearMemoryCache();
     diag.resetDeduplication();
-    const auto recovered = store.resolve(LifecycleTemplateKind::Disconnected, "https://example.org/page4", &diag);
-    EXPECT(recovered.tier == LifecycleTemplateTier::Bundled);
+    diag.clearHistory();
+    {
+        FyreLifecycleTemplateStore corruptStore(tmpDir, diagCb);
+        EXPECT(corruptStore.registerBundledVml(R"VML(<!doctype lvgl+vml>
+<vml><head><VStack template="disconnected" presentation="overlay"><Label>Bundled Offline</Label></VStack></head><body/></vml>)VML"));
+        const auto recovered = corruptStore.resolve(LifecycleKind::Disconnected, "https://example.org/page4");
+        EXPECT(recovered.tier == LifecycleTemplateTier::Bundled);
+    }
     bool sawLifecycleDiag = false;
     for (const auto& ev : diag.recentEvents()) {
         if (ev.code == DiagCode::kLifecycleCache) sawLifecycleDiag = true;
@@ -452,16 +469,15 @@ void test4TierLifecycleAndDiskCache() {
 
     // <= 32 origins LRU eviction test
     for (int i = 0; i < 36; ++i) {
-        store.updateFromLiveHead(
+        store.ingestParsedTemplates(
             "https://origin" + std::to_string(i) + ".example.org/",
-            env.envelope->lifecycleTemplates,
-            &diag);
+            env->lifecycleTemplates);
     }
     size_t fileCount = 0;
     for (const auto& entry : std::filesystem::directory_iterator(tmpDir, ec)) {
         if (entry.path().extension() == ".json") ++fileCount;
     }
-    EXPECT(fileCount <= FyreLifecycleTemplateStore::kMaxOriginsLru);
+    EXPECT(fileCount <= FyreLifecycleTemplateStore::kMaxCachedOrigins);
 
     // Context text substitution
     LifecycleContextValues ctx{"HTTP 503", 503, "https://example.org/api"};
@@ -509,6 +525,7 @@ void testNavigationDialogsDeepLinksAndRestorableState(HeadlessLvglFixture& fx) {
     EXPECT(router.route("fyre://counter", &diag) == "https://fyre.local/counter");
     EXPECT(!router.route("javascript://alert(1)", &diag).has_value());
     EXPECT(!router.route("https://fyre.local/../etc/passwd", &diag).has_value());
+    EXPECT(!router.route("fyre://../admin", &diag).has_value());
     EXPECT(!router.route("https://user:pass@fyre.local/vss", &diag).has_value());
     EXPECT(!router.route("fyre://counter:8080/x", &diag).has_value());
     EXPECT(!router.route("https://evil.org/vss", &diag).has_value());
@@ -524,7 +541,7 @@ void testNavigationDialogsDeepLinksAndRestorableState(HeadlessLvglFixture& fx) {
     EXPECT(dec.has_value() && dec->url == "https://fyre.local/forms" && dec->title == "Forms");
     EXPECT(!FyreRestorableSessionState::decodeJson(std::string(70000, ' '), &diag).has_value());
 
-    // FIFO Dialogs + Frozen snapshot FYRE-EVT-002 + $binding AttributeMutation
+    // FIFO Dialogs + Frozen snapshot FYRE-EVT-002 + Strictly Unidirectional EditControl
     auto host = std::make_unique<ProgrammaticMockHost>("lvgl");
     auto* rawHost = host.get();
     FyreEngine engine(std::move(host));
@@ -533,7 +550,7 @@ void testNavigationDialogsDeepLinksAndRestorableState(HeadlessLvglFixture& fx) {
     FyreTabSession* tab = engine.createTab("");
     tab->mount(fx.screen(), fx.group);
 
-    EXPECT(rawHost->loadVml(tab->tabId(), "https://fyre.local/nav", "<!doctype lvgl+vml><vml><body><VStack><Button id=\"b1\">Tap</Button></VStack></body></vml>") == Status::Ok);
+    EXPECT(rawHost->loadVml(tab->tabId(), "https://fyre.local/nav", "<!doctype lvgl+vml><vml><body><VStack><TextField id=\"tf1\" value=\"init\"/><Button id=\"b1\">Tap</Button></VStack></body></vml>") == Status::Ok);
 
     rawHost->emitDialog(DialogRequest{10, tab->tabId(), DialogKind::Alert, "First", ""});
     rawHost->emitDialog(DialogRequest{11, tab->tabId(), DialogKind::Prompt, "Second", "default"});
@@ -545,15 +562,25 @@ void testNavigationDialogsDeepLinksAndRestorableState(HeadlessLvglFixture& fx) {
     EXPECT(tab->respondToDialog(11, true, "ok-val"));
     EXPECT(tab->pendingDialogs().empty());
 
-    // $binding AttributeMutation
-    EXPECT(tab->mutateBoundAttribute(1, "showSheet", "false"));
-    const auto inputs = rawHost->queryRecordedInputs();
-    EXPECT(!inputs.empty() && inputs.back().event.tag == InputEvent::Tag::AttributeMutation);
-    EXPECT(inputs.back().event.eventName == "showSheetChanged");
+    // Strict unidirectional EditControl with monotonic editRevision (NEVER mutates DOM attributes!)
+    const auto* tfNode = tab->nodeStore().findByAttrId("tf1");
+    EXPECT(tfNode != nullptr);
+    if (tfNode != nullptr) {
+        const NodeId tfId = tfNode->id;
+        tab->dispatchEditControl(tfId, ControlState::text("H", 1, 1));
+        tab->dispatchEditControl(tfId, ControlState::text("Hi", 2, 2));
+        const auto inputs = rawHost->queryRecordedInputs();
+        EXPECT(inputs.size() >= 2);
+        EXPECT(inputs[inputs.size() - 2].event.tag == InputEventTag::EditControl);
+        EXPECT(inputs[inputs.size() - 2].event.editRevision == 1);
+        EXPECT(inputs.back().event.tag == InputEventTag::EditControl);
+        EXPECT(inputs.back().event.editRevision == 2);
+        EXPECT(tab->nodeStore().findNode(tfId)->attribute("value") == std::string_view("init"));
+    }
 
     // Frozen snapshot suppresses events with FYRE-EVT-002
     const size_t beforeFrozen = rawHost->queryRecordedInputs().size();
-    tab->setFrozenSnapshotPreview(tab->nodeStore().createSnapshot("https://fyre.local/nav", "Nav"));
+    tab->setFrozenSnapshotPreview(tab->nodeStore().captureSnapshot("k-nav", "https://fyre.local/nav", "Nav"));
     tab->dispatchActivate(1);
     EXPECT(rawHost->queryRecordedInputs().size() == beforeFrozen);
     bool sawEvt002 = false;
@@ -609,6 +636,82 @@ void testFontsAriaFocusDedupAndDevTools(HeadlessLvglFixture& fx) {
     EXPECT(aria.selected == true && aria.expanded == false && aria.disabled);
     EXPECT(aria.valueNow == 75.0 && aria.valueMin == 0.0 && aria.valueMax == 100.0);
     EXPECT(aria.valueText == "75 percent" && aria.live == "polite");
+
+    // Image `alt` fallback into `aria.label`
+    FyreNode imgNode;
+    imgNode.id = 78;
+    imgNode.tagName = "Image";
+    imgNode.attributes = {{"alt", "Fyre emblem"}};
+    const AriaMetadata imgAria = AriaMetadata::fromNode(imgNode, "img", &diag);
+    EXPECT(imgAria.label == "Fyre emblem");
+
+    // Binary FontFacePayload with nodeId != 0 dispatches "error" on bad bytes and
+    // font retirement scrubs live LVGL widgets safely before destruction (zero UAF!).
+    {
+        auto ffHost = std::make_unique<ProgrammaticMockHost>("lvgl");
+        auto* rawFfHost = ffHost.get();
+        FyreEngine ffEngine(std::move(ffHost));
+        ffEngine.diagnostics().setMirrorToStderr(false);
+        EXPECT(ffEngine.start() == Status::Ok);
+        FyreTabSession* ffTab = ffEngine.createTab("");
+        ffTab->mount(fx.screen(), fx.group);
+        EXPECT(rawFfHost->loadVml(ffTab->tabId(), "https://fyre.local/fonts",
+            "<!doctype lvgl+vml><vml><body><VStack><Label id=\"fl\">Font Test</Label></VStack></body></vml>") == Status::Ok);
+
+        FontFacePayload badFf;
+        badFf.nodeId = 9001;
+        badFf.family = "BadBinary";
+        badFf.weight = 400;
+        badFf.fontBytes = std::vector<uint8_t>{'w', 'O', 'F', '2', 0xFF, 0xFE, 0x01, 0x02};
+        rawFfHost->emitFontFace(badFf);
+        const auto ffInputs = rawFfHost->queryRecordedInputs();
+        bool sawFontErrorEvt = false;
+        for (const auto& rec : ffInputs) {
+            if (rec.event.tag == InputEventTag::CustomEvent &&
+                rec.event.nodeId == 9001 && rec.event.name == "error") {
+                sawFontErrorEvt = true;
+            }
+        }
+        EXPECT(sawFontErrorEvt);
+
+        // If a system TTF exists on the host OS, verify real TinyTTF replacement retires safely & scrubs active labels!
+        const std::vector<std::string> sysTtfCandidates = {
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/System/Library/Fonts/Supplemental/Courier New.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        };
+        for (const auto& path : sysTtfCandidates) {
+            std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+            if (!ifs.is_open()) continue;
+            const auto sz = ifs.tellg();
+            if (sz <= 0 || static_cast<size_t>(sz) > FyreFontRegistry::kMaxFontBytes) continue;
+            ifs.seekg(0, std::ios::beg);
+            std::vector<uint8_t> ttfBytes(static_cast<size_t>(sz));
+            ifs.read(reinterpret_cast<char*>(ttfBytes.data()), sz);
+
+            FyreFontRegistry uafReg;
+            EXPECT(uafReg.registerFontBytes("LiveSafeFont", 400, FontStyle::Normal, FontDisplay::Swap, ttfBytes, 16, &diag));
+            const lv_font_t* f1 = uafReg.resolveFont("LiveSafeFont", 400, FontStyle::Normal, 16);
+            EXPECT(f1 != nullptr);
+
+            lv_obj_t* lbl = lv_label_create(fx.screen());
+            lv_label_set_text(lbl, "Zero Font UAF");
+            lv_obj_set_style_text_font(lbl, f1, LV_PART_MAIN);
+
+            // Replace same family/weight/style: old face is retired, NOT freed while lbl holds f1!
+            EXPECT(uafReg.registerFontBytes("LiveSafeFont", 400, FontStyle::Normal, FontDisplay::Swap, ttfBytes, 16, &diag));
+            EXPECT(uafReg.retiredCount() == 1);
+            // Reclaiming scrubs lbl's style safely before calling lv_tiny_ttf_destroy()
+            uafReg.reclaimRetiredFonts();
+            EXPECT(uafReg.retiredCount() == 0);
+            EXPECT(lv_obj_get_style_text_font(lbl, LV_PART_MAIN) != f1);
+            lv_tick_inc(16);
+            lv_timer_handler();
+            lv_obj_delete(lbl);
+            break;
+        }
+        ffEngine.shutdown();
+    }
 
     // 4. Thread-safety stress across ModifierParser & FyreDiagnostics
     ModifierParser sharedParser;
@@ -827,8 +930,9 @@ void testInteractiveLvglEventsAndIncrementalReconcile(HeadlessLvglFixture& fx) {
     lv_tick_inc(16);
     lv_timer_handler();
     tab->syncGeometry();
-    const auto& geom = engine.host().geometrySnapshot(tab->tabId());
-    const auto cardBox = geom.layoutBox(cardId);
+    const auto geom = engine.host().geometrySnapshot(tab->tabId());
+    EXPECT(geom != nullptr);
+    const auto cardBox = geom ? geom->layoutBox(cardId) : std::optional<Rect>{};
     EXPECT(cardBox.has_value() && cardBox->width > 0.0 && cardBox->height > 0.0);
 
     // 6. Reduced-motion toggle updates reconciler state & pauses spinner animations cleanly
@@ -837,7 +941,140 @@ void testInteractiveLvglEventsAndIncrementalReconcile(HeadlessLvglFixture& fx) {
     tab->reconciler().setReducedMotion(false);
     EXPECT(!tab->reconciler().isReducedMotion());
 
+    // 7. Perf regression check: SetText-only commit MUST NOT call resetTrackedLocalStyles!
+    {
+        const NodeId cardTextNodeId = findNodeIdByAttrId(tab->nodeStore(), "card-text");
+        const auto* cardTextNode = tab->nodeStore().findNode(cardTextNodeId);
+        EXPECT(cardTextNode != nullptr && !cardTextNode->childIds.empty());
+        if (cardTextNode != nullptr && !cardTextNode->childIds.empty()) {
+            const NodeId rawTextId = cardTextNode->childIds.front();
+            const uint64_t resetsBefore = tab->reconciler().styleResetCount();
+            RenderCommit txtOnly;
+            txtOnly.tabId = tab->tabId();
+            txtOnly.sequence = tab->nodeStore().lastAppliedSequence() + 1;
+            txtOnly.ops.push_back(RenderOp::setText(rawTextId, "Card Body Updated"));
+            rawHost->emitCommit(txtOnly);
+            EXPECT(tab->reconciler().styleResetCount() == resetsBefore);
+            lv_obj_t* lblObj = tab->reconciler().widgetForNode(cardTextNodeId);
+            EXPECT(lblObj != nullptr && std::string_view(lv_label_get_text(lblObj)) == "Card Body Updated");
+        }
+    }
+
+    // 8. Physical TRBL CSSEnv push
+    {
+        const CSSEnv insets{59.0, 0.0, 34.0, 12.5, 336.25};
+        tab->setSafeAreaInsets(insets);
+        EXPECT(tab->cssEnv() == insets);
+    }
+
+    // 9. Async delete teardown safety: destroy tab while error banner async-delete is pending!
+    {
+        rawHost->emitNavigationFailure(tab->tabId(), NavigationFailure{tab->tabId(), "https://fyre.local/fail", "502", 502, false});
+        EXPECT(tab->errorBannerObject() != nullptr);
+        tab->dismissErrorBanner(true); // queues lv_obj_delete_async
+        const TabId closingId = tab->tabId();
+        engine.closeTab(closingId);    // MUST flush pending async deletes synchronously without UAF!
+        lv_tick_inc(16);
+        lv_timer_handler();
+    }
+
     engine.shutdown();
+}
+
+void testImageDecoderSecurityAndThreading() {
+    FyreDiagnostics diag;
+    diag.setMirrorToStderr(false);
+
+    // 1. Arbitrary local filesystem reads & /dev/zero MUST be blocked!
+    FyreImageLoader loader(FyreImageLoader::kDefaultMaxDimension);
+    EXPECT(loader.load("/etc/passwd", &diag) == nullptr);
+    EXPECT(loader.load("/dev/zero", &diag) == nullptr);
+    EXPECT(loader.load("file:///etc/passwd", &diag) == nullptr);
+    EXPECT(loader.load("../CMakeLists.txt", &diag) == nullptr);
+
+    // 2. Oversized PNG IHDR (8192x8192) MUST be rejected BEFORE decoding pixels!
+    {
+        std::vector<uint8_t> bigPng = {
+            0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 'I', 'H', 'D', 'R',
+            0x00, 0x00, 0x20, 0x00, // width = 8192
+            0x00, 0x00, 0x20, 0x00, // height = 8192
+            8, 6, 0, 0, 0,
+            0, 0, 0, 0,
+        };
+        EXPECT(!FyreImageLoader::decodeImageBytes(bigPng.data(), bigPng.size(), 1024).has_value());
+        EXPECT(!FyreImageLoader::decodeImageBytes(bigPng.data(), bigPng.size(), 4096).has_value());
+    }
+
+    // 3. BMP INT32_MIN height signed-overflow UB & valid 2x2 BMP decode
+    {
+        std::vector<uint8_t> badBmp(54, 0);
+        badBmp[0] = 'B';
+        badBmp[1] = 'M';
+        badBmp[10] = 54; // pixel offset
+        badBmp[14] = 40; // DIB header size
+        badBmp[18] = 2;  // width = 2
+        // height = INT32_MIN (0x80000000 LE)
+        badBmp[22] = 0x00;
+        badBmp[23] = 0x00;
+        badBmp[24] = 0x00;
+        badBmp[25] = 0x80;
+        badBmp[26] = 1;  // planes
+        badBmp[28] = 32; // bpp
+        EXPECT(!FyreImageLoader::decodeImageBytes(badBmp.data(), badBmp.size(), 1024).has_value());
+
+        // Valid 2x2 top-down 32-bit BMP (height = -2 => 0xFFFFFFFE LE)
+        std::vector<uint8_t> okBmp(54 + 16, 0);
+        okBmp[0] = 'B';
+        okBmp[1] = 'M';
+        okBmp[10] = 54;
+        okBmp[14] = 40;
+        okBmp[18] = 2;
+        okBmp[22] = 0xFE;
+        okBmp[23] = 0xFF;
+        okBmp[24] = 0xFF;
+        okBmp[25] = 0xFF;
+        okBmp[26] = 1;
+        okBmp[28] = 32;
+        okBmp[54] = 0x11; okBmp[55] = 0x22; okBmp[56] = 0x33; okBmp[57] = 0xFF;
+        const auto decoded = FyreImageLoader::decodeImageBytes(okBmp.data(), okBmp.size(), 1024);
+        EXPECT(decoded.has_value() && decoded->width == 2 && decoded->height == 2 && decoded->argb8888.size() == 16);
+        if (decoded.has_value()) {
+            EXPECT(decoded->argb8888[0] == 0x11 && decoded->argb8888[1] == 0x22 && decoded->argb8888[2] == 0x33);
+        }
+    }
+
+    // 4. Sandboxed bundled asset loading & concurrent multi-thread pure-C++20 PNG decode (ZERO LVGL allocator!)
+#ifdef FYRE_LVGL_ASSET_DIR
+    loader.setAssetBaseDir(FYRE_LVGL_ASSET_DIR);
+    EXPECT(loader.loadBundledAsset("../CMakeLists.txt", &diag) == nullptr);
+    const auto emblem = loader.loadBundledAsset("fyre-mark-128.png", &diag);
+    EXPECT(emblem != nullptr && emblem->width == 128 && emblem->height == 128);
+
+    std::ifstream ifs(std::filesystem::path(FYRE_LVGL_ASSET_DIR) / "fyre-mark-128.png", std::ios::binary | std::ios::ate);
+    EXPECT(ifs.is_open());
+    if (ifs.is_open()) {
+        const auto sz = ifs.tellg();
+        ifs.seekg(0, std::ios::beg);
+        std::vector<uint8_t> pngBytes(static_cast<size_t>(sz));
+        ifs.read(reinterpret_cast<char*>(pngBytes.data()), sz);
+
+        std::atomic<int> okDecodes{0};
+        std::vector<std::thread> workers;
+        for (int t = 0; t < 4; ++t) {
+            workers.emplace_back([&]() {
+                for (int i = 0; i < 8; ++i) {
+                    const auto res = FyreImageLoader::decodeImageBytes(pngBytes.data(), pngBytes.size(), 1024);
+                    if (res.has_value() && res->width == 128 && res->height == 128 && res->argb8888.size() == 128u * 128u * 4u) {
+                        okDecodes.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            });
+        }
+        for (auto& w : workers) w.join();
+        EXPECT(okDecodes.load() == 32);
+    }
+#endif
 }
 
 } // namespace
@@ -853,6 +1090,7 @@ int main() {
     testNavigationDialogsDeepLinksAndRestorableState(fx);
     testFontsAriaFocusDedupAndDevTools(fx);
     testInteractiveLvglEventsAndIncrementalReconcile(fx);
+    testImageDecoderSecurityAndThreading();
 
     std::cout << "fyre_lvgl_tests: " << g_passed << " assertions passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

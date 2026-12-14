@@ -1,10 +1,12 @@
 #pragma once
 
-#include "fyre/bridge/types.h"
+#include "fyre/bridge/node_store.hpp"
+#include "fyre/bridge/types.hpp"
 #include "fyre/lvgl/diagnostics.h"
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <list>
 #include <mutex>
 #include <optional>
@@ -30,7 +32,6 @@ struct ModifierArg {
         Color,
         String,
         Identifier,
-        Binding,
         Slot,
         AttrRef,
         Bool,
@@ -60,6 +61,8 @@ struct ModifierParseResult {
 };
 
 // Zero-dependency LVGL modifier lexer/parser with 512-entry LRU cache & DoS budgets (`SPEC.md` §6).
+// Strictly unidirectional: one-way `attr(name [type(...)][, fallback])` is supported;
+// two-way `$` binding syntax is rejected cleanly with FYRE-MOD-004.
 class ModifierParser {
 public:
     static constexpr size_t kMaxInputBytes = 32u * 1024u;
@@ -77,12 +80,12 @@ public:
         FyreDiagnostics* diag = nullptr,
         std::string_view nodeSummary = {});
 
-    // Parses & partitions VSS statements per VSS 1.0 §11 (context-specific before generic across statements,
+    // Parses & partitions VSS statements per VSS 1.1 §11 (context-specific before generic across statements,
     // enforcing intra-statement barrier violation FYRE-MOD-003).
     [[nodiscard]] std::vector<ParsedModifierCall> parseAndPartitionStatements(
         const std::vector<std::string>& statements,
         std::string_view targetTagName,
-        const std::vector<bridge::KeyValue>& nodeAttributes,
+        const bridge::AttributeMap& nodeAttributes,
         uint64_t modifierGeneration,
         FyreDiagnostics* diag = nullptr,
         std::string_view nodeSummary = {});

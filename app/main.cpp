@@ -1,7 +1,7 @@
-#include "fyre/bridge/profile.h"
 #include "fyre/lvgl/devtools.h"
 #include "fyre/lvgl/image_loader.h"
 #include "fyre/lvgl/lvgl_reconciler.h"
+#include "fyre/lvgl/profile.h"
 #include "fyre/showcase/showcase_controller.h"
 
 #include <lvgl.h>
@@ -30,7 +30,7 @@ namespace {
 
 struct CliOptions {
     std::string route = "/counter";
-    fyre::bridge::LvglTargetPreset preset = fyre::bridge::LvglTargetPreset::DesktopSim;
+    fyre::lvgl::LvglTargetPreset preset = fyre::lvgl::LvglTargetPreset::DesktopSim;
     int width = 0;
     int height = 0;
     std::string screenshotPath;
@@ -39,13 +39,13 @@ struct CliOptions {
     std::string triggerAction; // optional headless demo trigger: "offline" | "503"
 };
 
-void defaultDimensionsForPreset(fyre::bridge::LvglTargetPreset preset, int& w, int& h) {
+void defaultDimensionsForPreset(fyre::lvgl::LvglTargetPreset preset, int& w, int& h) {
     switch (preset) {
-    case fyre::bridge::LvglTargetPreset::Kiosk:      w = 1024; h = 600; break;
-    case fyre::bridge::LvglTargetPreset::Automotive: w = 1280; h = 480; break;
-    case fyre::bridge::LvglTargetPreset::Watch:      w = 360;  h = 360; break;
-    case fyre::bridge::LvglTargetPreset::IotTft:     w = 480;  h = 320; break;
-    case fyre::bridge::LvglTargetPreset::DesktopSim: w = 1280; h = 800; break;
+    case fyre::lvgl::LvglTargetPreset::Kiosk:      w = 1024; h = 600; break;
+    case fyre::lvgl::LvglTargetPreset::Automotive: w = 1280; h = 480; break;
+    case fyre::lvgl::LvglTargetPreset::Watch:      w = 360;  h = 360; break;
+    case fyre::lvgl::LvglTargetPreset::IotTft:     w = 480;  h = 320; break;
+    case fyre::lvgl::LvglTargetPreset::DesktopSim: w = 1280; h = 800; break;
     }
 }
 
@@ -70,11 +70,11 @@ bool parseCli(int argc, char** argv, CliOptions& opts) {
         } else if (arg.starts_with("--route=")) {
             opts.route = std::string(arg.substr(8));
         } else if (arg == "--target" && i + 1 < argc) {
-            if (auto p = fyre::bridge::parsePresetName(argv[++i])) {
+            if (auto p = fyre::lvgl::parsePresetName(argv[++i])) {
                 opts.preset = *p;
             }
         } else if (arg.starts_with("--target=")) {
-            if (auto p = fyre::bridge::parsePresetName(arg.substr(9))) {
+            if (auto p = fyre::lvgl::parsePresetName(arg.substr(9))) {
                 opts.preset = *p;
             }
         } else if (arg == "--theme" && i + 1 < argc) {
@@ -526,6 +526,7 @@ struct ShellState {
             if (auto* sess = controller->activeSession()) {
                 eng.setViewport(sess->tabId(), fyre::bridge::ViewportMetrics{
                     static_cast<double>(w), static_cast<double>(h), 1.0, 60.0});
+                sess->setSafeAreaInsets(fyre::bridge::CSSEnv{0.0, 0.0, 0.0, 0.0, 0.0});
                 sess->syncGeometry();
             }
         }
@@ -663,19 +664,28 @@ int main(int argc, char** argv) {
     lv_obj_set_style_pad_column(brandRow, 8, LV_PART_MAIN);
     lv_obj_set_scrollable(brandRow, false);
 
-    std::string logoPath;
+    std::filesystem::path assetDir;
+    {
+        std::error_code ec;
+        if (argc > 0 && argv[0] != nullptr) {
+            const std::filesystem::path exeAssets = std::filesystem::weakly_canonical(argv[0], ec).parent_path() / "assets";
+            if (!ec && std::filesystem::exists(exeAssets / "fyre-mark-128.png", ec)) {
+                assetDir = exeAssets;
+            }
+        }
 #ifdef FYRE_LVGL_ASSETS_DIR
-    const std::filesystem::path configuredLogo = std::filesystem::path(FYRE_LVGL_ASSETS_DIR) / "fyre-mark-128.png";
-    if (std::filesystem::exists(configuredLogo)) {
-        logoPath = configuredLogo.string();
-    }
+        if (assetDir.empty() && std::filesystem::exists(std::filesystem::path(FYRE_LVGL_ASSETS_DIR) / "fyre-mark-128.png", ec)) {
+            assetDir = FYRE_LVGL_ASSETS_DIR;
+        }
 #endif
-    if (logoPath.empty() && std::filesystem::exists("app/assets/fyre-mark-128.png")) {
-        logoPath = "app/assets/fyre-mark-128.png";
+        if (assetDir.empty() && std::filesystem::exists("app/assets/fyre-mark-128.png", ec)) {
+            assetDir = "app/assets";
+        }
     }
-    if (!logoPath.empty()) {
-        fyre::lvgl::FyreImageLoader logoLoader(36);
-        shell.brandLogoPixels = logoLoader.load(logoPath);
+    if (!assetDir.empty()) {
+        fyre::lvgl::FyreImageLoader logoLoader(fyre::lvgl::FyreImageLoader::kDefaultMaxDimension, 36);
+        logoLoader.setAssetBaseDir(assetDir.string());
+        shell.brandLogoPixels = logoLoader.loadBundledAsset("fyre-mark-128.png");
         if (shell.brandLogoPixels && shell.brandLogoPixels->width > 0) {
             shell.brandLogoDsc.header.magic = LV_IMAGE_HEADER_MAGIC;
             shell.brandLogoDsc.header.cf = LV_COLOR_FORMAT_ARGB8888;
@@ -690,8 +700,9 @@ int main(int argc, char** argv) {
 
 #if defined(FYRE_LVGL_USE_SDL) && FYRE_LVGL_USE_SDL
             if (!headless) {
-                fyre::lvgl::FyreImageLoader iconLoader(128);
-                if (auto iconBuf = iconLoader.load(logoPath); iconBuf && !iconBuf->argb8888.empty()) {
+                fyre::lvgl::FyreImageLoader iconLoader(fyre::lvgl::FyreImageLoader::kDefaultMaxDimension, 128);
+                iconLoader.setAssetBaseDir(assetDir.string());
+                if (auto iconBuf = iconLoader.loadBundledAsset("fyre-mark-128.png"); iconBuf && !iconBuf->argb8888.empty()) {
                     std::vector<uint8_t> mutableIcon = iconBuf->argb8888;
                     lv_sdl_window_set_icon(
                         display,

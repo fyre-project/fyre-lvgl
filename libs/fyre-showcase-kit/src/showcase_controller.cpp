@@ -1,7 +1,7 @@
 #include "fyre/showcase/showcase_controller.h"
 
-#include "fyre/bridge/vml_parser.h"
-#include "fyre/bridge/wire.h"
+#include "fyre/bridge/bridge.hpp"
+#include "fyre/bridge/wire_codec.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -34,13 +34,29 @@ std::string formatDecimal1(double v) {
     return ss.str();
 }
 
+std::string xmlEscape(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 16);
+    for (char c : s) {
+        switch (c) {
+        case '&': out += "&amp;"; break;
+        case '<': out += "&lt;"; break;
+        case '>': out += "&gt;"; break;
+        case '"': out += "&quot;"; break;
+        case '\'': out += "&apos;"; break;
+        default: out.push_back(c); break;
+        }
+    }
+    return out;
+}
+
 } // namespace
 
 const std::vector<ShowcaseRouteInfo>& ShowcaseController::allRoutes() {
     static const std::vector<ShowcaseRouteInfo> kRoutes = {
         {"/counter", "Counter & Overview", "01 Counter", false},
         {"/device-native", "Device-Native (Accept)", "02 Device", false},
-        {"/vss", "View Style Sheets (VSS 1.0)", "03 VSS 1.0", false},
+        {"/vss", "View Style Sheets (VSS 1.1)", "03 VSS 1.1", false},
         {"/typography", "Typography & Fonts", "04 Type", false},
         {"/buttons", "Buttons, Menus & Actions", "05 Buttons", false},
         {"/forms", "Forms & Controls", "06 Forms", false},
@@ -59,13 +75,13 @@ const std::vector<ShowcaseRouteInfo>& ShowcaseController::allRoutes() {
 }
 
 ShowcaseController::ShowcaseController(
-    bridge::LvglTargetPreset initialPreset,
+    lvgl::LvglTargetPreset initialPreset,
     std::filesystem::path cacheDir)
     : m_preset(initialPreset) {
-    auto host = std::make_unique<bridge::LocalVmlMockHost>(bridge::kDialectName);
+    auto host = std::make_unique<bridge::LocalVmlMockHost>(lvgl::kDialectName);
     m_mockHostPtr = host.get();
 
-    bridge::ClientProfile profile = bridge::makeLvglProfile(initialPreset);
+    bridge::ClientProfile profile = lvgl::makeLvglProfile(initialPreset);
     m_engine = std::make_unique<lvgl::FyreEngine>(
         std::move(host), std::move(profile), std::move(cacheDir));
 
@@ -99,7 +115,7 @@ ShowcaseController::ShowcaseController(
     </VStack>
   </head>
   <body><VStack/></body>
-</vml>)VML", &m_engine->diagnostics());
+</vml>)VML");
 
     registerAllRoutesAndStylesheets();
 }
@@ -175,7 +191,7 @@ std::string ShowcaseController::buildCounterVml() const {
        << "          <Badge class=\"accent-pill\">dialect: lvgl</Badge>\n"
        << "          <Badge color=\"#6366f1\">crane-mock v" << bridge::craneMockVersion() << "</Badge>\n"
        << "        </HStack>\n"
-       << "        <Text class=\"muted\">Spec-conformant embedded, kiosk, automotive, watch, and simulator client powered by VML 2.0, VSS 1.0, and LVGL 9.6.0.</Text>\n"
+       << "        <Text class=\"muted\">Spec-conformant Embedded Linux / MPU, kiosk, automotive, watch, and simulator client powered by VML 2.1, VSS 1.1, and LVGL 9.6.0.</Text>\n"
        << "      </Card>\n"
        << "      <Card class=\"hero-card\">\n"
        << "        <Heading level=\"2\">Interactive Counter (RenderOp Diffs)</Heading>\n"
@@ -264,7 +280,7 @@ std::string ShowcaseController::buildDeviceNativeVml(
        << "          <Badge color=\"#10b981\">" << dpi << " dpi | " << depth << "-bit | " << shape << "</Badge>\n"
        << "          <Badge color=\"#f97316\">encoder=" << encoder << " keypad=" << keypad << "</Badge>\n"
        << "        </HStack>\n"
-       << "        <Text class=\"muted\" style=\".text_font(12)\">Accept: " << acceptHeader << "</Text>\n"
+       << "        <Text class=\"muted\" style=\".text_font(12)\">Accept: " << xmlEscape(acceptHeader) << "</Text>\n"
        << "      </Card>\n"
        << tailoredBlock << "\n"
        << "      <Card class=\"hero-card\">\n"
@@ -285,7 +301,7 @@ std::string ShowcaseController::buildVssVml() const {
     return R"VML(<!doctype lvgl+vml>
 <vml>
   <head>
-    <title>View Style Sheets (VSS 1.0)</title>
+    <title>View Style Sheets (VSS 1.1)</title>
     <link rel="stylesheet" type="text/lvgl+vss" href="/styles/lvgl.vss"/>
     <style type="text/lvgl+vss">
       Card.inline-accent {
@@ -298,7 +314,7 @@ std::string ShowcaseController::buildVssVml() const {
     <VStack class="page" spacing="12">
       <Card class="vss-showcase-card supports-verified">
         <HStack spacing="10">
-          <Heading level="2">VSS 1.0 Cascade on LVGL 9</Heading>
+          <Heading level="2">VSS 1.1 Cascade on LVGL 9</Heading>
           <Badge class="accent-pill">@import + @layer</Badge>
           <Badge class="reset-demo">reset; verified</Badge>
         </HStack>
@@ -306,7 +322,7 @@ std::string ShowcaseController::buildVssVml() const {
       </Card>
       <Card class="hero-card inline-accent" data-accent="#f97316">
         <Heading level="3">Dynamic attr(data-accent) + @supports Probe</Heading>
-        <Text class="muted">This card border resolves from data-accent="#f97316" via VSS 1.0 Phase 2 cascade; green border above proves @supports (.bg_color(#38bdf8)) probed true.</Text>
+        <Text class="muted">This card border resolves from data-accent="#f97316" via VSS 1.1 Phase 2 cascade; green border above proves @supports (.bg_color(#38bdf8)) probed true.</Text>
         <HStack spacing="12">
           <Button id="vss-toggle-theme">Toggle Dark / Light (@media)</Button>
           <Arc value="82" min="0" max="100" interactive="false" style=".arc_color(#38bdf8).arc_width(10)"/>
@@ -341,8 +357,8 @@ std::string ShowcaseController::buildButtonsVml() const {
        << "          <Link id=\"buttons-nav-link\" href=\"/navigation\">Jump to Navigation Stack</Link>\n"
        << "          <Badge class=\"accent-pill\">LVGL 9.6</Badge>\n"
        << "        </HStack>\n"
-       << "        <Label id=\"btn-status\">Action: " << m_lastButtonAction
-       << " (clicks: " << m_buttonClicks << ") | Drive Mode: " << m_driveMode << "</Label>\n"
+       << "        <Label id=\"btn-status\">Action: " << xmlEscape(m_lastButtonAction)
+       << " (clicks: " << m_buttonClicks << ") | Drive Mode: " << xmlEscape(m_driveMode) << "</Label>\n"
        << "      </Card>\n"
        << "    </VStack>\n  </body>\n</vml>";
     return ss.str();
@@ -355,15 +371,15 @@ std::string ShowcaseController::buildFormsVml() const {
        << "    <VStack class=\"page\" spacing=\"12\">\n"
        << "      <Card class=\"hero-card\">\n"
        << "        <Heading level=\"2\">Forms &amp; Controls</Heading>\n"
-       << "        <Text class=\"muted\">Bidirectional LVGL 9 input controls synchronizing ControlState via EditControl without losing focus.</Text>\n"
-       << "        <Text id=\"form-status\">" << formatFormSummary() << "</Text>\n"
+       << "        <Text class=\"muted\">Unidirectional LVGL 9 input controls dispatching ControlState via EditControl with monotonic edit revisions without losing focus.</Text>\n"
+       << "        <Text id=\"form-status\">" << xmlEscape(formatFormSummary()) << "</Text>\n"
        << "      </Card>\n"
        << "      <Card class=\"hero-card\">\n"
        << "        <HStack spacing=\"14\">\n"
-       << "          <TextField id=\"device-name\" value=\"" << m_formHostname << "\" placeholder=\"Device Hostname\"/>\n"
+       << "          <TextField id=\"device-name\" value=\"" << xmlEscape(m_formHostname) << "\" placeholder=\"Device Hostname\"/>\n"
        << "          <TextField id=\"pin-code\" value=\"4821\" password=\"true\" placeholder=\"PIN\"/>\n"
        << "        </HStack>\n"
-       << "        <TextArea id=\"notes\" value=\"" << m_formNotes << "\" placeholder=\"Operator notes\"/>\n"
+       << "        <TextArea id=\"notes\" value=\"" << xmlEscape(m_formNotes) << "\" placeholder=\"Operator notes\"/>\n"
        << "        <HStack spacing=\"16\">\n"
        << "          <Switch id=\"hvac-switch\" isOn=\"" << (m_formHvacOn ? "true" : "false") << "\"/>\n"
        << "          <Checkbox id=\"telemetry-cb\" checked=\"" << (m_formTelemetryOn ? "true" : "false") << "\" label=\"Stream CAN Telemetry\"/>\n"
@@ -388,7 +404,7 @@ std::string ShowcaseController::buildCollectionsVml() const {
        << "      <Card class=\"hero-card\">\n"
        << "        <Heading level=\"2\">Lists, Tables &amp; Collections</Heading>\n"
        << "        <Text class=\"muted\">Native lv_table telemetry grid, interactive ListItem rows, and TabView segments.</Text>\n"
-       << "        <Label id=\"collection-status\">" << m_collectionStatus << "</Label>\n"
+       << "        <Label id=\"collection-status\">" << xmlEscape(m_collectionStatus) << "</Label>\n"
        << "      </Card>\n"
        << "      <Card class=\"hero-card\">\n"
        << "        <Table id=\"sensor-table\" headers=\"Node,Bus,Temp,Status\" data=\"MCU-01,SPI0,42C,OK;HMI-02,I2C1,38C,OK;BMS-03,CAN0,35C,OK\"/>\n"
@@ -582,7 +598,7 @@ void ShowcaseController::registerAllRoutesAndStylesheets() {
         const auto idAttr = node->attribute("id");
         if (!idAttr.has_value()) return;
 
-        if (ev.tag == bridge::InputEvent::Tag::Activate) {
+        if (ev.tag == bridge::InputEventTag::Activate) {
             if (*idAttr == "counter-inc") {
                 incrementCounter(1);
             } else if (*idAttr == "counter-dec") {
@@ -590,15 +606,15 @@ void ShowcaseController::registerAllRoutesAndStylesheets() {
             } else if (*idAttr == "counter-reset") {
                 incrementCounter(-m_counter);
             } else if (*idAttr == "preset-kiosk") {
-                setTargetPreset(bridge::LvglTargetPreset::Kiosk);
+                setTargetPreset(lvgl::LvglTargetPreset::Kiosk);
             } else if (*idAttr == "preset-auto") {
-                setTargetPreset(bridge::LvglTargetPreset::Automotive);
+                setTargetPreset(lvgl::LvglTargetPreset::Automotive);
             } else if (*idAttr == "preset-watch") {
-                setTargetPreset(bridge::LvglTargetPreset::Watch);
+                setTargetPreset(lvgl::LvglTargetPreset::Watch);
             } else if (*idAttr == "preset-tft") {
-                setTargetPreset(bridge::LvglTargetPreset::IotTft);
+                setTargetPreset(lvgl::LvglTargetPreset::IotTft);
             } else if (*idAttr == "preset-sim") {
-                setTargetPreset(bridge::LvglTargetPreset::DesktopSim);
+                setTargetPreset(lvgl::LvglTargetPreset::DesktopSim);
             } else if (*idAttr == "vss-toggle-theme") {
                 toggleColorScheme();
             } else if (*idAttr == "toggle-reduced-motion") {
@@ -644,7 +660,7 @@ void ShowcaseController::registerAllRoutesAndStylesheets() {
             } else if (*idAttr == "bench-run") {
                 (void)run200OpCommitBurst();
             }
-        } else if (ev.tag == bridge::InputEvent::Tag::EditControl) {
+        } else if (ev.tag == bridge::InputEventTag::EditControl) {
             if (*idAttr == "mode-menu" && !ev.controlState.listValues.empty()) {
                 m_driveMode = ev.controlState.listValues.front();
                 updateElementTextById(
@@ -654,31 +670,31 @@ void ShowcaseController::registerAllRoutesAndStylesheets() {
             } else if (*idAttr == "collection-tabs" && !ev.controlState.listValues.empty()) {
                 m_collectionStatus = "Active Tab: " + ev.controlState.listValues.front();
                 updateElementTextById("collection-status", m_collectionStatus);
-            } else if (*idAttr == "device-name" && ev.controlState.schema == bridge::ControlStateSchema::Text) {
+            } else if (*idAttr == "device-name" && ev.controlState.tag == bridge::ControlStateSchema::Text) {
                 m_formHostname = ev.controlState.textValue;
                 updateElementTextById("form-status", formatFormSummary());
-            } else if (*idAttr == "notes" && ev.controlState.schema == bridge::ControlStateSchema::Text) {
+            } else if (*idAttr == "notes" && ev.controlState.tag == bridge::ControlStateSchema::Text) {
                 m_formNotes = ev.controlState.textValue;
                 updateElementTextById("form-status", formatFormSummary());
-            } else if (*idAttr == "hvac-switch" && ev.controlState.schema == bridge::ControlStateSchema::Checked) {
+            } else if (*idAttr == "hvac-switch" && ev.controlState.tag == bridge::ControlStateSchema::Checked) {
                 m_formHvacOn = ev.controlState.checkedValue;
                 updateElementTextById("form-status", formatFormSummary());
-            } else if (*idAttr == "telemetry-cb" && ev.controlState.schema == bridge::ControlStateSchema::Checked) {
+            } else if (*idAttr == "telemetry-cb" && ev.controlState.tag == bridge::ControlStateSchema::Checked) {
                 m_formTelemetryOn = ev.controlState.checkedValue;
                 updateElementTextById("form-status", formatFormSummary());
-            } else if (*idAttr == "temp-spin" && ev.controlState.schema == bridge::ControlStateSchema::Numeric) {
+            } else if (*idAttr == "temp-spin" && ev.controlState.tag == bridge::ControlStateSchema::Numeric) {
                 m_formTemp = static_cast<int>(std::lround(ev.controlState.numericValue));
                 updateElementTextById("form-status", formatFormSummary());
-            } else if (*idAttr == "brightness-slider" && ev.controlState.schema == bridge::ControlStateSchema::Numeric) {
+            } else if (*idAttr == "brightness-slider" && ev.controlState.tag == bridge::ControlStateSchema::Numeric) {
                 m_formBrightness = static_cast<int>(std::lround(ev.controlState.numericValue));
                 updateElementTextById("form-status", formatFormSummary());
-            } else if (*idAttr == "fan-arc" && ev.controlState.schema == bridge::ControlStateSchema::Numeric) {
+            } else if (*idAttr == "fan-arc" && ev.controlState.tag == bridge::ControlStateSchema::Numeric) {
                 m_formFan = static_cast<int>(std::lround(ev.controlState.numericValue));
                 updateElementTextById("form-status", formatFormSummary());
             } else if (*idAttr == "zone-roller" && !ev.controlState.listValues.empty()) {
                 m_formZone = ev.controlState.listValues.front();
                 updateElementTextById("form-status", formatFormSummary());
-            } else if (*idAttr == "maint-cal" && ev.controlState.schema == bridge::ControlStateSchema::Date) {
+            } else if (*idAttr == "maint-cal" && ev.controlState.tag == bridge::ControlStateSchema::Date) {
                 m_formDate = ev.controlState.textValue;
                 updateElementTextById("form-status", formatFormSummary());
             }
@@ -702,11 +718,11 @@ bool ShowcaseController::start(std::string_view initialRoute) {
         if (!m_lastRenderedVml.empty()) {
             bridge::NodeId cursor = 1;
             const auto env = bridge::parseVmlEnvelope(m_lastRenderedVml, cursor);
-            if (env.ok() && !env.envelope->lifecycleTemplates.empty()) {
-                m_engine->lifecycleStore().updateFromLiveHead(
+            if (env.has_value() && !env->lifecycleTemplates.empty()) {
+                m_engine->lifecycleStore().ingestParsedTemplates(
                     ev.url,
-                    env.envelope->lifecycleTemplates,
-                    &m_engine->diagnostics());
+                    env->lifecycleTemplates,
+                    true);
             }
         }
         if (m_onRouteChanged) {
@@ -736,9 +752,9 @@ void ShowcaseController::navigateTo(std::string_view routePath) {
     m_session->navigate("https://fyre.local" + normalized);
 }
 
-void ShowcaseController::setTargetPreset(bridge::LvglTargetPreset preset) {
+void ShowcaseController::setTargetPreset(lvgl::LvglTargetPreset preset) {
     m_preset = preset;
-    bridge::ClientProfile prof = bridge::makeLvglProfile(preset);
+    bridge::ClientProfile prof = lvgl::makeLvglProfile(preset);
     prof.setParam("color-scheme", m_darkMode ? "dark" : "light");
     prof.setParam("reduced-motion", m_reducedMotion ? "true" : "false");
     m_engine->setClientProfile(std::move(prof));
@@ -851,7 +867,7 @@ BenchmarkMetrics ShowcaseController::run200OpCommitBurst() {
     }
     const auto tWire0 = std::chrono::steady_clock::now();
     bridge::WireEncoder enc;
-    (void)enc.writeSubtreeNodeChecked(deep);
+    (void)enc.writeSubtreeNode(deep);
     bridge::WireDecoder dec(enc.bytes());
     bridge::SubtreeNode decoded;
     (void)dec.readSubtreeNode(decoded, true);
