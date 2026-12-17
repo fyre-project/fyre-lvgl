@@ -114,7 +114,7 @@ cmake --install build --prefix /path/to/prefix
 - [View Style Sheets (VSS) 1.1.0](https://github.com/fyre-project/vss-spec/blob/main/SPEC.md)
 - [Shared C++20 Wire Bridge (`fyre-bridge-cpp` `v0.3.0`)](https://github.com/fyre-project/fyre-bridge-cpp)
 - [Shared Zig Mock Engine (`crane-mock` `v0.3.0`)](https://github.com/fyre-project/crane-mock)
-- [Crane Web Engine](https://github.com/zig-whatwg/crane)
+- [Crane Web Engine](https://github.com/crana-casa/crane)
 
 ---
 
